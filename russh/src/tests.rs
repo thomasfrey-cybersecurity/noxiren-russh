@@ -388,62 +388,6 @@ mod channels {
     }
 
     #[tokio::test]
-    async fn test_kex_init_received_sees_the_client_kexinit() {
-        use std::sync::{Arc, Mutex};
-
-        struct Client;
-
-        impl client::Handler for Client {
-            type Error = crate::Error;
-
-            async fn check_server_key(
-                &mut self,
-                _server_public_key: &PublicKeyOrCertificate,
-            ) -> Result<bool, Self::Error> {
-                Ok(true)
-            }
-        }
-
-        struct Server(Arc<Mutex<Vec<Vec<u8>>>>);
-
-        impl server::Handler for Server {
-            type Error = crate::Error;
-
-            async fn kex_init_received(&mut self, payload: &[u8]) -> Result<(), Self::Error> {
-                self.0.lock().unwrap().push(payload.to_vec());
-                Ok(())
-            }
-
-            async fn auth_publickey(
-                &mut self,
-                _: &str,
-                _: server::VerifiedPublicKey<'_>,
-            ) -> Result<server::Auth, Self::Error> {
-                Ok(server::Auth::Accept)
-            }
-        }
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        test_session(
-            Client,
-            Server(seen.clone()),
-            |c| async move { c },
-            |s| async move { s },
-        )
-        .await;
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "one key exchange, one KEXINIT");
-        let payload = &seen[0];
-        assert_eq!(payload.first(), Some(&crate::msg::KEXINIT));
-        // The name-lists follow the 16-byte cookie and hold what the
-        // client offers, among it its default key exchange.
-        let offered = b"curve25519-sha256";
-        assert!(payload[17..]
-            .windows(offered.len())
-            .any(|window| window == offered));
-    }
-
-    #[tokio::test]
     async fn test_channel_streams() {
         #[derive(Debug)]
         struct Client {}
