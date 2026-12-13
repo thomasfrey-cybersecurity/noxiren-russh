@@ -302,6 +302,50 @@ pub struct VerifiedPublicKey<'a> {
 pub trait Handler: Sized {
     type Error: From<crate::Error> + Send;
 
+    /// Called with each `SSH_MSG_KEXINIT` the client sends, the first one
+    /// and those of a re-key, before the algorithms are negotiated, so it
+    /// is called also when the client and the server have no algorithm in
+    /// common. `payload` is the whole message as received, starting with
+    /// its message number (20): the cookie, the ten name-lists,
+    /// `first_kex_packet_follows` and the reserved field (RFC 4253,
+    /// section 7.1).
+    ///
+    /// This lets a server identify the client's implementation, for
+    /// example by a HASSH fingerprint (the MD5 of the key exchange, cipher,
+    /// MAC and compression name-lists the client offers for
+    /// client-to-server), or log what it offered. Returning an error ends
+    /// the connection.
+    ///
+    /// # Untrusted input
+    ///
+    /// The payload comes from an unauthenticated peer and is checked for
+    /// nothing but its message number: it may be truncated, its lengths may
+    /// point past its end and its name-lists may hold any bytes, since the
+    /// negotiation that rejects such a message runs only after this call.
+    /// A parser of it must check every length and field boundary itself and
+    /// must not trust the names to be ASCII. Its size is bounded only by the
+    /// transport's maximum packet length (some 256 KiB), and a peer can
+    /// send one with every re-key: copy or keep no more of it than needed,
+    /// and bound what is kept per connection.
+    ///
+    /// # Time
+    ///
+    /// The key exchange waits for the returned future, before
+    /// authentication and with every re-key, and no timeout of the
+    /// transport runs while it does ([`Config::inactivity_timeout`] is
+    /// not checked until it completes). A server can use that wait to pace
+    /// a peer; otherwise the handler should return at once, bound any work
+    /// it awaits (for example with `tokio::time::timeout`) and hand slower
+    /// work, such as a database write, to a bounded queue it does not wait
+    /// on when full.
+    #[allow(unused_variables)]
+    fn kex_init_received(
+        &mut self,
+        payload: &[u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Check authentication using the "none" method.
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
