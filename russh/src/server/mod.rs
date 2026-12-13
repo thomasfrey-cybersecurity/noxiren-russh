@@ -302,6 +302,27 @@ pub struct VerifiedPublicKey<'a> {
 pub trait Handler: Sized {
     type Error: From<crate::Error> + Send;
 
+    /// Called with each `SSH_MSG_KEXINIT` the client sends, the first one
+    /// and those of a re-key, before the algorithms are negotiated, so it
+    /// is called also when the client and the server have no algorithm in
+    /// common. `payload` is the whole message as received, starting with
+    /// its message number (20): the cookie, the ten name-lists,
+    /// `first_kex_packet_follows` and the reserved field (RFC 4253,
+    /// section 7.1).
+    ///
+    /// This lets a server identify the client's implementation, for
+    /// example by a HASSH fingerprint (the MD5 of the key exchange, cipher,
+    /// MAC and compression name-lists the client offers for
+    /// client-to-server), or log what it offered. Returning an error ends
+    /// the connection.
+    #[allow(unused_variables)]
+    fn kex_init_received(
+        &mut self,
+        payload: &[u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Check authentication using the "none" method.
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
