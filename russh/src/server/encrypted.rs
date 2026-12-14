@@ -645,6 +645,62 @@ mod tests {
         }
     }
 
+    /// sshd 10.0p1 (`serverloop.c`, `server_input_channel_open`) refuses a
+    /// channel type it does not open for a client with one
+    /// `CHANNEL_OPEN_FAILURE`: reason 2, "open failed", an empty language
+    /// tag; before a refused `tun@openssh.com` it sends a debug message.
+    #[tokio::test]
+    async fn a_refused_channel_type_is_answered_once_like_openssh() {
+        use crate::tests::raw_no_crypto::{MSG_CHANNEL_OPEN, push_u32};
+        for (typ, rest, debug) in [
+            (
+                &b"tun@openssh.com"[..],
+                &[0, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff][..],
+                Some(&b"Server has rejected tunnel device forwarding"[..]),
+            ),
+            (
+                b"tun@openssh.com",
+                &[0, 0, 0, 7, 0, 0, 0, 0],
+                Some(b"Unsupported tunnel device mode."),
+            ),
+            (b"x-unknown@example.org", &[], None),
+            (b"auth-agent@openssh.com", &[], None),
+        ] {
+            let mut session = RawSession::connect().await;
+            session.auth_none().await.unwrap();
+            let mut open = vec![MSG_CHANNEL_OPEN];
+            encode_string(&mut open, typ);
+            push_u32(&mut open, 5);
+            push_u32(&mut open, 1024 * 1024);
+            push_u32(&mut open, 32 * 1024);
+            open.extend_from_slice(rest);
+            session.send_packet(&open).await.unwrap();
+
+            let what = String::from_utf8_lossy(typ);
+            if let Some(text) = debug {
+                let mut expected = vec![msg::DEBUG, 0];
+                encode_string(&mut expected, text);
+                encode_string(&mut expected, b"");
+                let packet = read_packet(&mut session.stream).await.unwrap();
+                assert_eq!(packet, expected, "{what}");
+            }
+            let mut expected = vec![msg::CHANNEL_OPEN_FAILURE];
+            push_u32(&mut expected, 5);
+            push_u32(&mut expected, 2);
+            encode_string(&mut expected, b"open failed");
+            encode_string(&mut expected, b"");
+            let packet = read_packet(&mut session.stream).await.unwrap();
+            assert_eq!(packet, expected, "{what}");
+            // No second refusal follows.
+            let next = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                read_packet(&mut session.stream),
+            )
+            .await;
+            assert!(next.is_err(), "{what}: {next:?}");
+        }
+    }
+
     /// A packet the way a peer frames it, with any padding length and
     /// any length field, so that the framing checks can be reached.
     fn framed(packet_length: u32, padding_length: u8, rest: &[u8]) -> Vec<u8> {
@@ -3821,31 +3877,30 @@ impl Session {
                     .channel_open_direct_streamlocal(channel, &d.socket_path, reply, self)
                     .await
             }
-            ChannelType::ForwardedStreamLocal(_) => {
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.fail(
-                        &mut enc.write,
-                        msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-                        b"Unsupported channel type",
-                    )?;
-                }
-                Ok(())
-            }
-            ChannelType::AgentForward => {
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.fail(
-                        &mut enc.write,
-                        msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-                        b"Unsupported channel type",
-                    )?;
-                }
+            // sshd opens none of these for a client: it refuses them as it
+            // refuses a type it does not know, with one CHANNEL_OPEN_FAILURE
+            // of reason 2 (`server_input_channel_open`). The reply handle
+            // sends it; written here as well, the handle's drop would send
+            // a second, on which an OpenSSH client disconnects.
+            ChannelType::ForwardedStreamLocal(_) | ChannelType::AgentForward => {
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 Ok(())
             }
             ChannelType::Unknown { typ } => {
                 debug!("unknown channel type: {typ}");
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.unknown_type(&mut enc.write)?;
+                if typ == "tun@openssh.com" {
+                    // `server_request_tun` with `PermitTunnel no`, the
+                    // default: a debug message before the refusal, and an
+                    // end of the connection without the mode.
+                    let mode = map_err!(u32::decode(r))?;
+                    let text = match mode {
+                        // SSH_TUNMODE_POINTOPOINT, SSH_TUNMODE_ETHERNET
+                        1 | 2 => "Server has rejected tunnel device forwarding",
+                        _ => "Unsupported tunnel device mode.",
+                    };
+                    self.common.debug(false, text, "")?;
                 }
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 Ok(())
             }
         }
