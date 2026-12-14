@@ -287,19 +287,18 @@ impl<C> CommonSession<C> {
         message: &str,
         language_tag: &str,
     ) -> Result<(), crate::Error> {
-        let debug = |buf: &mut Vec<u8>| {
-            push_packet!(buf, {
-                msg::DEBUG.encode(buf)?;
-                (always_display as u8).encode(buf)?;
-                message.encode(buf)?;
-                language_tag.encode(buf)?;
-            });
+        let payload = |buf: &mut Vec<u8>| -> Result<(), crate::Error> {
+            msg::DEBUG.encode(buf)?;
+            (always_display as u8).encode(buf)?;
+            message.encode(buf)?;
+            language_tag.encode(buf)?;
             Ok(())
         };
         if let Some(ref mut enc) = self.encrypted {
-            debug(&mut enc.write)
+            push_packet!(enc.write, payload(&mut enc.write))
         } else {
-            debug(&mut self.packet_writer.buffer().buffer)
+            // Framed by the packet writer, as `disconnect` is.
+            self.packet_writer.packet(payload).map(|_| ())
         }
     }
 
