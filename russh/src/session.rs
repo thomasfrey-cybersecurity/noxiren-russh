@@ -59,7 +59,18 @@ pub(crate) struct Encrypted {
     pub rekey_wanted: bool,
     pub received_extensions: Vec<String>,
     pub extension_info_awaiters: HashMap<String, Vec<oneshot::Sender<()>>>,
+    /// The most bytes of output the session holds to be written before it
+    /// leaves channel data in the channel's pending data: `usize::MAX`
+    /// unless the side sets one (the server, [`MAX_HELD_OUTPUT`]).
+    pub output_limit: usize,
 }
+
+/// The output a server holds to be written before it takes more from its
+/// channels: OpenSSH's sshd polls its channels only while less than 128 KiB
+/// waits (`ssh_packet_not_very_much_data_to_write`). Without it a peer that
+/// sets a channel's maximum packet size to 1 turns each byte of output into
+/// a packet of 36 bytes or more, all of a window held at once.
+pub(crate) const MAX_HELD_OUTPUT: usize = 128 * 1024;
 
 /// A packet read during a key exchange whose processing waits until the
 /// exchange is done, with the sequence number it was received with.
@@ -211,6 +222,7 @@ impl<C> CommonSession<C> {
             rekey_wanted: false,
             received_extensions: Vec::new(),
             extension_info_awaiters: HashMap::new(),
+            output_limit: usize::MAX,
         });
         self.remote_to_local = newkeys.cipher.remote_to_local;
         self.packet_writer
@@ -429,10 +441,11 @@ impl Encrypted {
     fn flush_channel(
         write: &mut Vec<u8>,
         channel: &mut ChannelParams,
+        limit: usize,
     ) -> Result<ChannelFlushResult, crate::Error> {
         let mut pending_size = 0;
         while let Some((buf, a, from)) = channel.pending_data.pop_front() {
-            let size = Self::data_noqueue(write, channel, &buf, a, from)?;
+            let size = Self::data_noqueue(write, channel, &buf, a, from, limit, 0)?;
             pending_size += size;
             if from + size < buf.len() {
                 channel.pending_data.push_front((buf, a, from + size));
@@ -449,6 +462,7 @@ impl Encrypted {
         writer: &mut PacketWriter,
         channel: &mut ChannelParams,
         is_rekeying: bool,
+        limit: usize,
     ) -> Result<ChannelFlushResult, crate::Error> {
         let mut pending_size = 0;
         while let Some((buf, a, from)) = channel.pending_data.pop_front() {
@@ -457,9 +471,9 @@ impl Encrypted {
             // KEXINIT and NEWKEYS, and `Encrypted::flush` holds `write` back
             // until the kex completes.
             let size = if write.is_empty() && !is_rekeying {
-                Self::data_noqueue_direct(writer, channel, &buf, a, from)?
+                Self::data_noqueue_direct(writer, channel, &buf, a, from, limit)?
             } else {
-                Self::data_noqueue(write, channel, &buf, a, from)?
+                Self::data_noqueue(write, channel, &buf, a, from, limit, writer.buffered())?
             };
             pending_size += size;
             if from + size < buf.len() {
@@ -495,7 +509,7 @@ impl Encrypted {
 
     pub fn flush_pending(&mut self, channel: ChannelId) -> Result<usize, crate::Error> {
         let flush_result = match self.channels.get_mut(&channel) {
-            Some(ch) => Self::flush_channel(&mut self.write, ch)?,
+            Some(ch) => Self::flush_channel(&mut self.write, ch, self.output_limit)?,
             None => return Ok(0),
         };
         let wrote = flush_result.wrote();
@@ -510,7 +524,13 @@ impl Encrypted {
         is_rekeying: bool,
     ) -> Result<usize, crate::Error> {
         let flush_result = match self.channels.get_mut(&channel) {
-            Some(ch) => Self::flush_channel_with_writer(&mut self.write, writer, ch, is_rekeying)?,
+            Some(ch) => Self::flush_channel_with_writer(
+                &mut self.write,
+                writer,
+                ch,
+                is_rekeying,
+                self.output_limit,
+            )?,
             None => return Ok(0),
         };
         let wrote = flush_result.wrote();
@@ -561,13 +581,16 @@ impl Encrypted {
 
     /// Push the largest amount of `&buf0[from..]` that can fit into
     /// the window, dividing it into packets if it is too large, and
-    /// return the length that was written.
+    /// return the length that was written. Once `held` and `write` hold
+    /// `limit` bytes, the packet written is the last.
     fn data_noqueue(
         write: &mut Vec<u8>,
         channel: &mut ChannelParams,
         buf0: &[u8],
         a: Option<u32>,
         from: usize,
+        limit: usize,
+        held: usize,
     ) -> Result<usize, crate::Error> {
         if from >= buf0.len() {
             return Ok(0);
@@ -586,7 +609,11 @@ impl Encrypted {
             None => 4 + 1 + 4 + 4,
             Some(_) => 4 + 1 + 4 + 4 + 4,
         };
-        write.reserve(buf_len.saturating_add(packet_count.saturating_mul(packet_overhead)));
+        write.reserve(
+            buf_len
+                .saturating_add(packet_count.saturating_mul(packet_overhead))
+                .min(limit.saturating_add(max_packet_size + packet_overhead)),
+        );
 
         while !buf.is_empty() {
             // Compute the length we're allowed to send.
@@ -616,9 +643,12 @@ impl Encrypted {
             {
                 buf = &buf[off..]
             }
+            if held.saturating_add(write.len()) >= limit {
+                break;
+            }
         }
         trace!("buf.len() = {:?}, buf_len = {:?}", buf.len(), buf_len);
-        Ok(buf_len)
+        Ok(buf_len - buf.len())
     }
 
     fn data_noqueue_direct(
@@ -627,6 +657,7 @@ impl Encrypted {
         buf0: &Bytes,
         a: Option<u32>,
         from: usize,
+        limit: usize,
     ) -> Result<usize, crate::Error> {
         if from >= buf0.len() {
             return Ok(0);
@@ -646,9 +677,14 @@ impl Encrypted {
             None => 1 + 4 + 4,
             Some(_) => 1 + 4 + 4 + 4,
         };
+        // Reserve for what the limit lets out, not for the whole window.
+        let fitting = limit / (channel_payload_overhead + max_packet_size.min(buf_len)) + 1;
+        let packets = packet_count.min(fitting);
         writer.reserve_cleartext_packet_output(
-            buf_len.saturating_add(packet_count.saturating_mul(channel_payload_overhead)),
-            packet_count,
+            buf_len
+                .min(packets.saturating_mul(max_packet_size))
+                .saturating_add(packets.saturating_mul(channel_payload_overhead)),
+            packets,
         );
 
         while !buf.is_empty() {
@@ -675,8 +711,11 @@ impl Encrypted {
             {
                 buf = &buf[off..]
             }
+            if writer.buffered() >= limit {
+                break;
+            }
         }
-        Ok(buf_len)
+        Ok(buf_len - buf.len())
     }
 
     #[allow(dead_code)]
@@ -693,7 +732,8 @@ impl Encrypted {
                 channel.pending_data.push_back((buf0, None, 0));
                 return Ok(());
             }
-            let buf_len = Self::data_noqueue(&mut self.write, channel, &buf0, None, 0)?;
+            let buf_len =
+                Self::data_noqueue(&mut self.write, channel, &buf0, None, 0, self.output_limit, 0)?;
             if buf_len < buf0.len() {
                 channel.pending_data.push_back((buf0, None, buf_len))
             }
@@ -718,9 +758,17 @@ impl Encrypted {
                 return Ok(());
             }
             let buf_len = if self.write.is_empty() {
-                Self::data_noqueue_direct(writer, channel, &buf0, None, 0)?
+                Self::data_noqueue_direct(writer, channel, &buf0, None, 0, self.output_limit)?
             } else {
-                Self::data_noqueue(&mut self.write, channel, &buf0, None, 0)?
+                Self::data_noqueue(
+                    &mut self.write,
+                    channel,
+                    &buf0,
+                    None,
+                    0,
+                    self.output_limit,
+                    writer.buffered(),
+                )?
             };
             if buf_len < buf0.len() {
                 channel.pending_data.push_back((buf0, None, buf_len))
@@ -746,7 +794,15 @@ impl Encrypted {
                 channel.pending_data.push_back((buf0, Some(ext), 0));
                 return Ok(());
             }
-            let buf_len = Self::data_noqueue(&mut self.write, channel, &buf0, Some(ext), 0)?;
+            let buf_len = Self::data_noqueue(
+                &mut self.write,
+                channel,
+                &buf0,
+                Some(ext),
+                0,
+                self.output_limit,
+                0,
+            )?;
             if buf_len < buf0.len() {
                 channel.pending_data.push_back((buf0, Some(ext), buf_len))
             }
@@ -770,9 +826,17 @@ impl Encrypted {
                 return Ok(());
             }
             let buf_len = if self.write.is_empty() {
-                Self::data_noqueue_direct(writer, channel, &buf0, Some(ext), 0)?
+                Self::data_noqueue_direct(writer, channel, &buf0, Some(ext), 0, self.output_limit)?
             } else {
-                Self::data_noqueue(&mut self.write, channel, &buf0, Some(ext), 0)?
+                Self::data_noqueue(
+                    &mut self.write,
+                    channel,
+                    &buf0,
+                    Some(ext),
+                    0,
+                    self.output_limit,
+                    writer.buffered(),
+                )?
             };
             if buf_len < buf0.len() {
                 channel.pending_data.push_back((buf0, Some(ext), buf_len))
@@ -982,6 +1046,7 @@ mod tests {
             rekey_wanted: false,
             received_extensions: Vec::new(),
             extension_info_awaiters: HashMap::new(),
+            output_limit: usize::MAX,
         }
     }
 
@@ -1418,6 +1483,58 @@ mod tests {
             clear_packet_types(&writer.buffer().buffer),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+    }
+
+    /// A peer that sets a channel's maximum packet size to 1 gets its
+    /// output a packet a byte, but the session holds at most the limit and
+    /// one packet of it; the rest waits in the channel and follows, in
+    /// order, once what was held is written.
+    #[test]
+    fn the_output_held_for_a_one_byte_packet_size_is_bounded() {
+        let channel_id = ChannelId(22);
+        let payload: Bytes = (0..64 * 1024).map(|i| i as u8).collect::<Vec<u8>>().into();
+        let mut encrypted = test_encrypted();
+        encrypted.output_limit = super::MAX_HELD_OUTPUT;
+        let mut channel = test_channel_windowed(channel_id, 44, u32::MAX, false, false);
+        channel.pending_data.clear();
+        channel.recipient_maximum_packet_size = 1;
+        encrypted.channels.insert(channel_id, channel);
+        let mut writer = PacketWriter::clear();
+        // The largest a packet of one byte of data can be on the wire.
+        let packet = 4 + 1 + 1 + 4 + 4 + 1 + 8 + 32;
+
+        encrypted
+            .data_with_writer(&mut writer, channel_id, payload.clone(), false)
+            .unwrap();
+        let mut sent = Vec::new();
+        let mut turns = 0;
+        loop {
+            assert!(writer.buffered() <= super::MAX_HELD_OUTPUT + packet, "{}", writer.buffered());
+            if writer.buffered() == 0 {
+                break;
+            }
+            sent.extend_from_slice(&writer.buffer().buffer);
+            writer.buffer().buffer.clear();
+            encrypted
+                .flush_pending_with_writer(&mut writer, channel_id, false)
+                .unwrap();
+            turns += 1;
+        }
+        assert!(turns > 1, "the limit held nothing back");
+        assert!(!encrypted.has_pending_data(channel_id));
+        // Every byte arrived, in order, one a packet.
+        let mut data = Vec::new();
+        let mut cursor = 0;
+        while cursor < sent.len() {
+            let len = BigEndian::read_u32(&sent[cursor..]) as usize;
+            let padding = sent[cursor + 4] as usize;
+            let body = &sent[cursor + 5..cursor + 4 + len - padding];
+            assert_eq!(body[0], msg::CHANNEL_DATA);
+            assert_eq!(BigEndian::read_u32(&body[5..]), 1);
+            data.push(body[9]);
+            cursor += 4 + len;
+        }
+        assert_eq!(data, payload);
     }
 
     #[test]

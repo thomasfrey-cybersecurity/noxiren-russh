@@ -705,6 +705,36 @@ impl Session {
             // to `select!`, which picks up any client-side event first. Gated on
             // `!kex.active()` to match the `select!` receiver arm.
             const MAX_MESSAGES_PER_BATCH: usize = 64;
+            // Channel data the held-output limit left pending goes out
+            // once what was held is written, before the loop waits again:
+            // nothing else would wake it while the peer's window is open.
+            if !self.kex.active()
+                && self.common.packet_writer.buffered() == 0
+                && let Some(enc) = self.common.encrypted.as_mut()
+                && enc.write.is_empty()
+                && enc.has_any_pending_data()
+            {
+                enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
+                let wrote = self.common.packet_writer.buffered() > 0
+                    || self.common.encrypted.as_ref().is_some_and(|enc| !enc.write.is_empty());
+                if wrote {
+                    self.flush()?;
+                    crate::flush_or_timeout(
+                        &mut self.common.packet_writer,
+                        &mut stream_write,
+                        inactivity_timer.as_mut(),
+                    )
+                    .await?;
+                    // As every other turn of the loop that sent no keepalive.
+                    if let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
+                        inactivity_timer.as_mut().as_pin_mut(),
+                        self.common.config.inactivity_timeout,
+                    ) {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + d);
+                    }
+                    continue;
+                }
+            }
             // Leave application messages in the bounded receiver once a peer's
             // channel window is exhausted. Network reads remain active so a
             // window adjustment can release the queued data.
@@ -1756,6 +1786,7 @@ mod tests {
                     rekey_wanted: false,
                     received_extensions: Vec::new(),
                     extension_info_awaiters: HashMap::new(),
+                    output_limit: usize::MAX,
                 }),
                 auth_method: None,
                 auth_attempts: 0,
