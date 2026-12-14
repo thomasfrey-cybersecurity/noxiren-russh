@@ -1491,6 +1491,9 @@ async fn reply<H: Handler + Send>(
                             },
                             newkeys,
                         );
+                        if let Some(enc) = session.common.encrypted.as_mut() {
+                            enc.output_limit = crate::session::MAX_HELD_OUTPUT;
+                        }
 
                         session.maybe_send_ext_info()?;
                     }
