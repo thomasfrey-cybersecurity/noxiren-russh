@@ -56,6 +56,11 @@ impl super::OpeningKey for Key {
         packet_length.try_into().unwrap()
     }
 
+    // Cleartext packets, with their length, fill blocks of 8 bytes.
+    fn aligned(&self, packet_length: usize) -> bool {
+        (super::PACKET_LENGTH_LEN + packet_length).is_multiple_of(8)
+    }
+
     fn tag_len(&self) -> usize {
         0
     }

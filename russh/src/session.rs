@@ -259,22 +259,23 @@ impl<C> CommonSession<C> {
         description: &str,
         language_tag: &str,
     ) -> Result<(), crate::Error> {
-        let disconnect = |buf: &mut Vec<u8>| {
-            push_packet!(buf, {
-                msg::DISCONNECT.encode(buf)?;
-                (reason as u32).encode(buf)?;
-                description.encode(buf)?;
-                language_tag.encode(buf)?;
-            });
+        let payload = |buf: &mut Vec<u8>| -> Result<(), crate::Error> {
+            msg::DISCONNECT.encode(buf)?;
+            (reason as u32).encode(buf)?;
+            description.encode(buf)?;
+            language_tag.encode(buf)?;
             Ok(())
         };
         if !self.disconnected {
             self.disconnected = true;
-            return if let Some(ref mut enc) = self.encrypted {
-                disconnect(&mut enc.write)
+            if let Some(ref mut enc) = self.encrypted {
+                push_packet!(enc.write, payload(&mut enc.write))?;
             } else {
-                disconnect(&mut self.packet_writer.buffer().buffer)
-            };
+                // Before the first key exchange the packet is framed and
+                // padded here; written to the output as it is, it would
+                // lack its padding length.
+                self.packet_writer.packet(payload)?;
+            }
         }
         Ok(())
     }

@@ -748,6 +748,23 @@ impl Session {
                 r = &mut reading => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
+                        Err(Error::PaddingLength(padding)) => {
+                            // OpenSSH tells the peer and waits until it is
+                            // written before it closes ("Corrupted padlen").
+                            self.common.disconnect(
+                                crate::Disconnect::ProtocolError,
+                                &format!("Corrupted padlen {padding} on input."),
+                                "",
+                            )?;
+                            self.flush()?;
+                            crate::flush_or_timeout(
+                                &mut self.common.packet_writer,
+                                &mut stream_write,
+                                inactivity_timer.as_mut(),
+                            )
+                            .await?;
+                            return Err(Error::PaddingLength(padding).into());
+                        }
                         Err(e) => return Err(e.into())
                     };
                     if buffer.buffer.len() < 5 {
