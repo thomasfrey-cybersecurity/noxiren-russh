@@ -14,9 +14,32 @@ pub(crate) fn ensure_end(reader: &Decoder<impl Reader>) -> Result<(), crate::Err
     Ok(reader.ensure_finished()?)
 }
 
+/// The name of a request or a channel type as OpenSSH reads it (a C
+/// string): one NUL at its end is dropped and one inside is an error. A name
+/// that is not UTF-8 is an unknown one, not a broken message: compare
+/// [`name_text`] with the known names and keep the bytes as they came.
+pub(crate) fn decode_name<R: Reader>(r: &mut Decoder<R>) -> Result<bytes::Bytes, crate::Error> {
+    let mut name = map_err!(bytes::Bytes::decode(r))?;
+    if name.last() == Some(&0) {
+        name.truncate(name.len() - 1);
+    }
+    if name.contains(&0) {
+        return Err(crate::Error::Inconsistent);
+    }
+    Ok(name)
+}
+
+/// A name from [`decode_name`] as text; one that is not UTF-8 matches no
+/// known name.
+pub(crate) fn name_text(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(name)
+}
+
 #[derive(Debug)]
 pub struct OpenChannelMessage {
     pub typ: ChannelType,
+    /// The channel type as it came.
+    pub(crate) raw_type: bytes::Bytes,
     pub recipient_channel: u32,
     pub recipient_window_size: u32,
     pub recipient_maximum_packet_size: u32,
@@ -30,15 +53,25 @@ impl OpenChannelMessage {
     /// intentionally opaque so applications can implement extension-specific
     /// parsing and compatibility behavior.
     pub fn parse<R: Reader>(r: &mut Decoder<R>) -> Result<Self, crate::Error> {
+        let msg = Self::parse_any_packet_size(r)?;
+        // A zero max packet size can never be satisfied, so writes would stall forever.
+        if msg.recipient_maximum_packet_size == 0 {
+            return Err(crate::Error::Inconsistent);
+        }
+        Ok(msg)
+    }
+
+    /// [`Self::parse`] for a peer that may announce a maximum packet size of
+    /// zero, which OpenSSH's sshd accepts: nothing is ever sent to it.
+    pub(crate) fn parse_any_packet_size<R: Reader>(
+        r: &mut Decoder<R>,
+    ) -> Result<Self, crate::Error> {
         // https://tools.ietf.org/html/rfc4254#section-5.1
-        let typ = map_err!(String::decode(r))?;
+        let raw_type = decode_name(r)?;
+        let typ = name_text(&raw_type).into_owned();
         let sender = map_err!(u32::decode(r))?;
         let window = map_err!(u32::decode(r))?;
         let maxpacket = map_err!(u32::decode(r))?;
-        // A zero max packet size can never be satisfied, so writes would stall forever.
-        if maxpacket == 0 {
-            return Err(crate::Error::Inconsistent);
-        }
 
         let typ = match typ.as_str() {
             "session" => {
@@ -86,6 +119,7 @@ impl OpenChannelMessage {
 
         Ok(Self {
             typ,
+            raw_type,
             recipient_channel: sender,
             recipient_window_size: window,
             recipient_maximum_packet_size: maxpacket,

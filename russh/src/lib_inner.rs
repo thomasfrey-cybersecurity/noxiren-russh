@@ -519,6 +519,21 @@ pub(crate) struct ChannelParams {
     /// Whether we have already sent `SSH_MSG_CHANNEL_CLOSE` for this channel
     /// and are awaiting the peer's `SSH_MSG_CHANNEL_CLOSE` (RFC 4254 §5.3).
     local_close_sent: bool,
+    /// Whether the peer's `SSH_MSG_CHANNEL_CLOSE` arrived while ours is still
+    /// to be sent by the application (`server::Config::openssh_connection`).
+    peer_close_received: bool,
+    /// Whether a receive window was ever open to the peer: a channel may be
+    /// confirmed without one ([`ChannelOpenHandleInner::accept_with_window`]).
+    window_opened: bool,
+    /// What the peer sent past its window in a row
+    /// (`server::Config::openssh_connection`).
+    window_exceeded: u32,
+    /// Whether the peer's `SSH_MSG_CHANNEL_EOF` arrived.
+    peer_eof_received: bool,
+    /// Whether the peer announced a maximum packet size of zero, which
+    /// `server::Config::openssh_connection` accepts as sshd does: nothing is
+    /// ever sent to it, and what the application sends waits.
+    takes_no_packets: bool,
 }
 
 impl ChannelParams {
@@ -602,6 +617,18 @@ impl<M: Send> ChannelOpenHandleInner<M> {
     /// Accept the channel open request.
     pub async fn accept(mut self) {
         if let Some(pending) = self.inner.take() {
+            let _ = self.sender.send((self.make_msg)(pending, Ok(())));
+        }
+    }
+
+    /// Accept the channel open request with a receive window other than the
+    /// configured one, as OpenSSH's sshd opens a session with none and grants
+    /// it when a program starts.
+    pub async fn accept_with_window(mut self, window: u32) {
+        if let Some(mut pending) = self.inner.take() {
+            pending.window_size = window;
+            pending.channel_params.sender_window_size = window;
+            pending.channel_params.window_opened = window > 0;
             let _ = self.sender.send((self.make_msg)(pending, Ok(())));
         }
     }

@@ -17,10 +17,9 @@ use std::cell::RefCell;
 use std::time::SystemTime;
 
 use auth::*;
-use byteorder::{BigEndian, ByteOrder};
 use bytes::Bytes;
 use cert::PublicKeyOrCertificate;
-use log::{debug, error, info, trace, warn};
+use log::{debug, error, trace, warn};
 use msg;
 use signature::Verifier;
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
@@ -33,32 +32,118 @@ use crate::keys::PrivateKeyWithHashAlg;
 use crate::keys::key::parse_public_key;
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
+use crate::session::InputUse;
+use super::session::extended_data_after_eof;
+
+/// What [`Config::openssh_connection`](super::Config::openssh_connection)
+/// makes of a message before it is handled.
+enum Screened {
+    Pass,
+    /// Ignored, for the channel of this number.
+    Ignore(u32),
+    Refuse(String),
+}
+
+/// Split a big-endian `u32` off `body`.
+fn split_u32(body: &[u8]) -> Option<(u32, &[u8])> {
+    let (number, rest) = body.split_first_chunk::<4>()?;
+    Some((u32::from_be_bytes(*number), rest))
+}
+
+/// The encoded terminal modes of a `pty-req` (RFC 4254 section 8), read as
+/// OpenSSH's `ssh_tty_parse_modes`: a mode given twice keeps its last value,
+/// an unknown one is skipped, one from 160 ends the list, and a list with
+/// bytes behind its end sets no mode. Holds each mode at most once.
+pub(super) fn decode_terminal_modes(mut encoded: &[u8]) -> Result<Vec<(Pty, u32)>, crate::Error> {
+    let mut modes: Vec<(Pty, u32)> = Vec::new();
+    while let Some((&opcode, rest)) = encoded.split_first() {
+        encoded = rest;
+        if opcode == 0 || opcode >= 160 {
+            break;
+        }
+        let (value, rest) = split_u32(encoded).ok_or(crate::Error::Inconsistent)?;
+        encoded = rest;
+        let Some(mode) = Pty::from_u8(opcode) else {
+            debug!("pty-req: unknown mode {opcode}");
+            continue;
+        };
+        match modes.iter_mut().find(|(known, _)| *known == mode) {
+            Some(known) => known.1 = value,
+            None => modes.push((mode, value)),
+        }
+    }
+    if !encoded.is_empty() {
+        debug!("pty-req: {} bytes behind the modes", encoded.len());
+        modes.clear();
+    }
+    Ok(modes)
+}
+
+/// The encoded terminal modes of a `pty-req`, read strictly: the list ends
+/// with its end marker or its last byte, every mode has its value, and at most
+/// 130 modes come. A mode russh does not know takes its place in the list as
+/// `TTY_OP_END`.
+fn decode_terminal_modes_strict(mut encoded: &[u8]) -> Result<Vec<(Pty, u32)>, crate::Error> {
+    let mut modes = Vec::new();
+    while let Some((&opcode, rest)) = encoded.split_first() {
+        if opcode == 0 {
+            if !rest.is_empty() {
+                return Err(crate::Error::Inconsistent);
+            }
+            break;
+        }
+        let (value, rest) = split_u32(rest).ok_or(crate::Error::Inconsistent)?;
+        if modes.len() >= 130 {
+            error!("pty-req: too many pty codes");
+            return Err(crate::Error::Inconsistent);
+        }
+        match Pty::from_u8(opcode) {
+            Some(mode) => modes.push((mode, value)),
+            None => {
+                debug!("pty-req: unknown pty code {opcode:?}");
+                modes.push((Pty::TTY_OP_END, 0));
+            }
+        }
+        encoded = rest;
+    }
+    Ok(modes)
+}
+
+/// The server's keys a `hostkeys-prove-00@openssh.com` request names.
+fn hostkeys_requested<'a>(
+    keys: &'a [PrivateKey],
+    r: &mut Decoder<impl Reader>,
+) -> Result<Vec<(&'a PrivateKey, Bytes)>, crate::Error> {
+    let mut requested = Vec::new();
+    while !r.is_finished() {
+        let blob = Bytes::decode(r)?;
+        let wanted = parse_public_key(&blob)?;
+        let key = keys
+            .iter()
+            .find(|key| key.public_key().key_data() == wanted.key_data())
+            .ok_or(crate::Error::UnknownKey)?;
+        requested.push((key, blob));
+    }
+    Ok(requested)
+}
 
 fn hostkeys_proof(
-    keys: &[PrivateKey],
+    requested: &[(&PrivateKey, Bytes)],
     session_id: &[u8],
     kex_host_key_algorithm: &Algorithm,
-    r: &mut Decoder<impl Reader>,
 ) -> Result<Vec<u8>, crate::Error> {
     let rsa_hash = match kex_host_key_algorithm {
         Algorithm::Rsa { hash } => *hash,
         _ => Some(HashAlg::Sha512),
     };
     let mut proof = Vec::new();
-    while !r.is_finished() {
-        let blob = Bytes::decode(r)?;
-        let requested = parse_public_key(&blob)?;
-        let key = keys
-            .iter()
-            .find(|key| key.public_key().key_data() == requested.key_data())
-            .ok_or(crate::Error::UnknownKey)?;
-
+    for (key, blob) in requested {
         let mut signed = CryptoVec::new();
         "hostkeys-prove-00@openssh.com".encode(&mut signed)?;
         session_id.encode(&mut signed)?;
         blob.encode(&mut signed)?;
         sign_with_hash_alg(
-            &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), rsa_hash),
+            &PrivateKeyWithHashAlg::new(Arc::new((*key).clone()), rsa_hash),
             &signed,
         )?
         .encode(&mut proof)?;
@@ -241,9 +326,22 @@ impl Session {
                 }
                 enc.state = EncryptedState::Authenticated;
                 map_err!(self.announce_host_keys())?;
+                // `openssh_connection` left this state when it sent the
+                // success (`Session::flush`).
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
             (EncryptedState::Authenticated, Some((msg, r))) => {
+                if self.common.config.openssh_connection {
+                    match self.screen_message(*msg, r)? {
+                        Screened::Pass => {}
+                        Screened::Ignore(channel) => {
+                            return handler.channel_message_ignored(channel, buf, self).await;
+                        }
+                        Screened::Refuse(text) => {
+                            return self.refuse_connection(handler, &text).await;
+                        }
+                    }
+                }
                 let mut r = map_err!(Decoder::new(r))?;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
@@ -716,7 +814,12 @@ mod tests {
                 let mut expected = vec![msg::DEBUG, 0];
                 encode_string(&mut expected, text);
                 encode_string(&mut expected, b"");
-                let packet = read_packet(&mut session.stream).await.unwrap();
+                let mut packet = read_packet(&mut session.stream).await.unwrap();
+                // The host keys are announced along the first message after
+                // the authentication.
+                if packet.first() == Some(&msg::GLOBAL_REQUEST) {
+                    packet = read_packet(&mut session.stream).await.unwrap();
+                }
                 assert_eq!(packet, expected, "{what}");
             }
             let mut expected = vec![msg::CHANNEL_OPEN_FAILURE];
@@ -724,7 +827,10 @@ mod tests {
             push_u32(&mut expected, 2);
             encode_string(&mut expected, b"open failed");
             encode_string(&mut expected, b"");
-            let packet = read_packet(&mut session.stream).await.unwrap();
+            let mut packet = read_packet(&mut session.stream).await.unwrap();
+            if packet.first() == Some(&msg::GLOBAL_REQUEST) {
+                packet = read_packet(&mut session.stream).await.unwrap();
+            }
             assert_eq!(packet, expected, "{what}");
             // No second refusal follows.
             let next = tokio::time::timeout(
@@ -940,6 +1046,13 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("{what}: no answer"))
         .unwrap();
+        // The host keys are announced along the first message after the
+        // authentication.
+        let reply = if reply.first() == Some(&msg::GLOBAL_REQUEST) {
+            read_packet(&mut session.stream).await.unwrap()
+        } else {
+            reply
+        };
         let mut expected = vec![msg::UNIMPLEMENTED];
         expected.extend_from_slice(&seqn.to_be_bytes());
         assert_eq!(reply, expected, "{what}");
@@ -2480,6 +2593,7 @@ mod tests {
             sender: handle,
             pending_reads: Vec::new(),
             pending_len: 0,
+            reserved_channels: Default::default(),
             pending_limit: 0,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
@@ -3276,6 +3390,100 @@ fn push_userauth_info_request(
 }
 
 impl Session {
+    /// End the connection as OpenSSH's `ssh_packet_disconnect` does.
+    async fn refuse_connection<H: Handler + Send>(
+        &mut self,
+        handler: &mut H,
+        text: &str,
+    ) -> Result<(), H::Error> {
+        handler.protocol_error(text, self).await?;
+        map_err!(self.common.disconnect(Disconnect::ProtocolError, text, ""))?;
+        Ok(())
+    }
+
+    /// What OpenSSH's sshd checks of a channel message before it looks at the
+    /// channel's program (`channel_from_packet_id` and the `channel_input_*`
+    /// functions in `channels.c`, `server_input_channel_req` in
+    /// `serverloop.c`). An error is an end without a message, sshd's `fatal`.
+    fn screen_message(&self, msg: u8, body: &[u8]) -> Result<Screened, Error> {
+        let what = match msg {
+            msg::CHANNEL_DATA => "data",
+            msg::CHANNEL_EXTENDED_DATA => "extended data",
+            msg::CHANNEL_EOF => "ieof",
+            msg::CHANNEL_CLOSE => "oclose",
+            msg::CHANNEL_OPEN_CONFIRMATION => "open confirmation",
+            msg::CHANNEL_OPEN_FAILURE => "open failure",
+            msg::CHANNEL_WINDOW_ADJUST => "window adjust",
+            msg::CHANNEL_REQUEST => "",
+            _ => return Ok(Screened::Pass),
+        };
+        let channel_of = |id: u32| {
+            self.common
+                .encrypted
+                .as_ref()
+                .and_then(|enc| enc.channels.get(&ChannelId(id)))
+        };
+        // The handler has not answered the open yet: sshd ignores what comes
+        // for a channel that is still connecting.
+        let reserved = |id: u32| self.reserved_channels.contains(&ChannelId(id));
+
+        if msg == msg::CHANNEL_REQUEST {
+            let (id, rest) = split_u32(body).ok_or(Error::Inconsistent)?;
+            let mut r = Decoder::new(rest)?;
+            crate::parsing::decode_name(&mut r)?;
+            u8::decode(&mut r)?;
+            return Ok(match channel_of(id) {
+                Some(channel) if channel.local_close_sent => Screened::Ignore(id),
+                Some(_) => Screened::Pass,
+                None if reserved(id) => Screened::Ignore(id),
+                None => Screened::Refuse(format!(
+                    "server_input_channel_req: unknown channel {}",
+                    id.cast_signed()
+                )),
+            });
+        }
+
+        let invalid = || Ok(Screened::Refuse(format!("Invalid {what} message")));
+        let Some((id, rest)) = split_u32(body) else {
+            return invalid();
+        };
+        if id > i32::MAX.unsigned_abs() {
+            return Ok(Screened::Refuse(format!("Invalid {what} channel id")));
+        }
+        let Some(channel) = channel_of(id) else {
+            if reserved(id) || msg == msg::CHANNEL_WINDOW_ADJUST {
+                return Ok(Screened::Ignore(id));
+            }
+            return Ok(Screened::Refuse(format!(
+                "{what} packet referred to nonexistent channel {id}"
+            )));
+        };
+        match msg {
+            msg::CHANNEL_EOF | msg::CHANNEL_CLOSE if !rest.is_empty() => invalid(),
+            msg::CHANNEL_OPEN_CONFIRMATION | msg::CHANNEL_OPEN_FAILURE if channel.confirmed => {
+                Ok(Screened::Refuse(format!(
+                    "Received {what} for non-opening channel {id}."
+                )))
+            }
+            msg::CHANNEL_WINDOW_ADJUST => match split_u32(rest) {
+                Some((add, [])) => {
+                    channel
+                        .recipient_window_size
+                        .checked_add(add)
+                        .ok_or(Error::Inconsistent)?;
+                    Ok(Screened::Pass)
+                }
+                _ => invalid(),
+            },
+            msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA | msg::CHANNEL_EOF
+                if channel.local_close_sent || channel.peer_close_received =>
+            {
+                Ok(Screened::Ignore(id))
+            }
+            _ => Ok(Screened::Pass),
+        }
+    }
+
     async fn server_read_authenticated<H: Handler + Send, R: Reader>(
         &mut self,
         handler: &mut H,
@@ -3291,8 +3499,14 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3 unless already sent locally.
-                    enc.close_from_peer(channel_num)?;
+                    if self.common.config.openssh_connection {
+                        if !enc.note_close_from_peer(channel_num)? {
+                            return Ok(());
+                        }
+                    } else {
+                        // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3 unless already sent locally.
+                        enc.close_from_peer(channel_num)?;
+                    }
                 }
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit
@@ -3309,6 +3523,9 @@ impl Session {
                 map_err!(ensure_end(r))?;
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
+                }
+                if let Some(ref mut enc) = self.common.encrypted {
+                    enc.note_eof_from_peer(channel_num);
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     chan.send(ChannelMsg::Eof).await.unwrap_or(())
@@ -3333,14 +3550,48 @@ impl Session {
                 let target = self.target_window_size;
 
                 #[allow(clippy::collapsible_if)]
+                let mut taken = InputUse::Deliver;
+                let ext_after_eof = extended_data_after_eof(&self.common.remote_sshid);
+                #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if self.common.config.manual_window {
+                    if self.common.config.manual_window && self.common.config.openssh_connection {
+                        taken = enc.take_input_openssh(
+                            channel_num,
+                            data.len(),
+                            ext.is_some(),
+                            self.common.config.window_size,
+                            ext_after_eof,
+                        );
+                    } else if self.common.config.manual_window {
                         enc.consume_window(channel_num, data.len());
                     } else if enc.adjust_window_size(channel_num, &data, target)? {
                         let window = handler.adjust_window(channel_num, self.target_window_size);
                         if window > 0 {
                             self.target_window_size = window
                         }
+                    }
+                }
+                match taken {
+                    InputUse::Deliver => {}
+                    InputUse::Drop => {
+                        self.flush()?;
+                        let mut message = vec![msg];
+                        map_err!(channel_num.encode(&mut message))?;
+                        if let Some(ext) = ext {
+                            map_err!(ext.encode(&mut message))?;
+                        }
+                        map_err!(data.encode(&mut message))?;
+                        return handler
+                            .channel_message_ignored(channel_num.0, &message, self)
+                            .await;
+                    }
+                    InputUse::Refuse if ext.is_some() => {
+                        let text = format!("Received extended_data after EOF on channel {channel_num}.");
+                        return self.refuse_connection(handler, &text).await;
+                    }
+                    InputUse::Refuse => {
+                        let text = format!("channel {channel_num}: peer ignored channel window");
+                        return self.refuse_connection(handler, &text).await;
                     }
                 }
                 self.flush()?;
@@ -3444,7 +3695,8 @@ impl Session {
 
             msg::CHANNEL_REQUEST => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
-                let req_type = map_err!(String::decode(r))?;
+                let raw_type = crate::parsing::decode_name(r)?;
+                let req_type = crate::parsing::name_text(&raw_type);
                 let wants_reply = map_err!(u8::decode(r))?;
                 if let Some(ref mut enc) = self.common.encrypted
                     && let Some(channel) = enc.channels.get_mut(&channel_num)
@@ -3456,62 +3708,23 @@ impl Session {
                     // was denied): drop it without invoking any handler callback.
                     return Ok(());
                 }
-                match req_type.as_str() {
+                match req_type.as_ref() {
                     "pty-req" => {
                         let term = map_err!(String::decode(r))?;
                         let col_width = map_err!(u32::decode(r))?;
                         let row_height = map_err!(u32::decode(r))?;
                         let pix_width = map_err!(u32::decode(r))?;
                         let pix_height = map_err!(u32::decode(r))?;
-                        let mut modes = [(Pty::TTY_OP_END, 0); 130];
-                        let mut i = 0;
-                        {
-                            let mode_string = map_err!(Bytes::decode(r))?;
-                            let mut mode_bytes = mode_string.as_ref();
-                            while !mode_bytes.is_empty() {
-                                #[allow(clippy::indexing_slicing)] // length checked
-                                let code = mode_bytes[0];
-                                if code == 0 {
-                                    if mode_bytes.len() != 1 {
-                                        return Err(Error::Inconsistent.into());
-                                    }
-                                    break;
-                                }
-                                if mode_bytes.len() < 5 {
-                                    return Err(Error::Inconsistent.into());
-                                }
-                                #[allow(clippy::indexing_slicing)] // length checked
-                                let num = BigEndian::read_u32(&mode_bytes[1..5]);
-                                debug!("code = {code:?}");
-                                if i >= modes.len() {
-                                    error!("pty-req: too many pty codes");
-                                    return Err(Error::Inconsistent.into());
-                                }
-                                if let Some(code) = Pty::from_u8(code) {
-                                    #[allow(clippy::indexing_slicing)]
-                                    // i < modes.len() checked above
-                                    {
-                                        modes[i] = (code, num);
-                                    }
-                                } else {
-                                    info!("pty-req: unknown pty code {code:?}");
-                                }
-                                i += 1;
-
-                                #[allow(clippy::indexing_slicing, reason = "length checked")]
-                                {
-                                    mode_bytes = &mode_bytes[5..];
-                                }
-                            }
-                        }
+                        let encoded = map_err!(Bytes::decode(r))?;
+                        let modes = if self.common.config.openssh_connection {
+                            decode_terminal_modes(&encoded)?
+                        } else {
+                            decode_terminal_modes_strict(&encoded)?
+                        };
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            // Only the first `i` entries were decoded from the
-                            // request; the rest of `modes` is padding and must
-                            // not be passed on as if the client had sent it.
-                            #[allow(clippy::indexing_slicing)] // `i <= modes.len()` checked above
-                            let terminal_modes = modes[..i].to_vec();
+                            let terminal_modes = modes.clone();
                             let _ = chan
                                 .send(ChannelMsg::RequestPty {
                                     want_reply: true,
@@ -3526,7 +3739,6 @@ impl Session {
                         }
 
                         debug!("handler.pty_request {channel_num:?}");
-                        #[allow(clippy::indexing_slicing)] // `modes` length checked
                         handler
                             .pty_request(
                                 channel_num,
@@ -3535,7 +3747,7 @@ impl Session {
                                 row_height,
                                 pix_width,
                                 pix_height,
-                                &modes[0..i],
+                                &modes,
                                 self,
                             )
                             .await
@@ -3571,9 +3783,20 @@ impl Session {
                             .await
                     }
                     "env" => {
-                        let env_variable = map_err!(String::decode(r))?;
-                        let env_value = map_err!(String::decode(r))?;
+                        let env_variable = map_err!(Bytes::decode(r))?;
+                        let env_value = map_err!(Bytes::decode(r))?;
                         map_err!(ensure_end(r))?;
+                        let (Ok(env_variable), Ok(env_value)) = (
+                            String::from_utf8(env_variable.to_vec()),
+                            String::from_utf8(env_value.to_vec()),
+                        ) else {
+                            let mut data = Vec::new();
+                            map_err!(env_variable.as_ref().encode(&mut data))?;
+                            map_err!(env_value.as_ref().encode(&mut data))?;
+                            return self
+                                .answer_other_request(handler, Some(channel_num), b"env", &data)
+                                .await;
+                        };
 
                         if let Some(chan) = self.channels.get(&channel_num) {
                             let _ = chan
@@ -3690,14 +3913,17 @@ impl Session {
                         handler.signal(channel_num, signal, self).await
                     }
                     x => {
-                        warn!("unknown channel request {x}");
-                        self.channel_failure(channel_num)?;
-                        Ok(())
+                        debug!("unknown channel request {x}");
+                        let mut data = vec![0; r.remaining_len()];
+                        map_err!(r.read(&mut data))?;
+                        self.answer_other_request(handler, Some(channel_num), &raw_type, &data)
+                            .await
                     }
                 }
             }
             msg::GLOBAL_REQUEST => {
-                let req_type = map_err!(String::decode(r))?;
+                let raw_type = crate::parsing::decode_name(r)?;
+                let req_type = crate::parsing::name_text(&raw_type).into_owned();
                 self.common.wants_reply = map_err!(u8::decode(r))? != 0;
                 match req_type.as_str() {
                     "tcpip-forward" => {
@@ -3768,12 +3994,28 @@ impl Session {
                         Ok(())
                     }
                     "hostkeys-prove-00@openssh.com" => {
+                        let config = self.common.config.clone();
+                        let requested = match hostkeys_requested(&config.keys, r) {
+                            Ok(requested)
+                                if handler.host_keys_prove(requested.len(), self).await? =>
+                            {
+                                requested
+                            }
+                            Ok(_) => {
+                                self.request_failure();
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                debug!("refusing hostkeys-prove-00@openssh.com: {e:?}");
+                                self.request_failure();
+                                return Ok(());
+                            }
+                        };
                         if let Some(ref mut enc) = self.common.encrypted {
                             match hostkeys_proof(
-                                &self.common.config.keys,
+                                &requested,
                                 &enc.session_id,
                                 &enc.host_key_algorithm,
-                                r,
                             ) {
                                 Ok(proof) if self.common.wants_reply => {
                                     self.common.wants_reply = false;
@@ -3788,6 +4030,16 @@ impl Session {
                                     self.request_failure();
                                 }
                             }
+                        }
+                        Ok(())
+                    }
+                    _ if std::str::from_utf8(&raw_type).is_err() => {
+                        let mut data = vec![0; r.remaining_len()];
+                        map_err!(r.read(&mut data))?;
+                        if handler.request_other(None, &raw_type, &data, self).await? {
+                            self.request_success();
+                        } else {
+                            self.request_failure();
                         }
                         Ok(())
                     }
@@ -3921,9 +4173,17 @@ impl Session {
         handler: &mut H,
         r: &mut Decoder<R>,
     ) -> Result<(), H::Error> {
-        let msg = OpenChannelMessage::parse(r)?;
+        let openssh = self.common.config.openssh_connection;
+        let msg = if openssh {
+            OpenChannelMessage::parse_any_packet_size(r)?
+        } else {
+            OpenChannelMessage::parse(r)?
+        };
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
+            if openssh {
+                enc.number_next_channel_lowest(&self.reserved_channels);
+            }
             enc.new_channel_id()
         } else {
             unreachable!()
@@ -3944,6 +4204,11 @@ impl Session {
             pending_eof: false,
             pending_close: false,
             local_close_sent: false,
+            peer_close_received: false,
+            window_opened: true,
+            window_exceeded: 0,
+            peer_eof_received: false,
+            takes_no_packets: openssh && msg.recipient_maximum_packet_size == 0,
         };
 
         let (channel, channel_ref) = Channel::new(
@@ -3968,6 +4233,49 @@ impl Session {
             |pending, result| Msg::ChannelOpenReply { pending, result },
         );
 
+        if openssh {
+            self.reserved_channels.insert(sender_channel);
+        }
+        self.dispatch_channel_open(handler, r, &msg, channel, reply)
+            .await?;
+        if openssh {
+            // An answer the handler gave at once comes before the client's
+            // next message, which may be for this channel already.
+            while let Ok(reply) = self.priority_receiver.try_recv() {
+                self.dispatch_msg(reply)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer a channel request that only the handler can know.
+    async fn answer_other_request<H: Handler + Send>(
+        &mut self,
+        handler: &mut H,
+        channel: Option<ChannelId>,
+        name: &[u8],
+        data: &[u8],
+    ) -> Result<(), H::Error> {
+        debug!("handler.request_other {channel:?}");
+        let success = handler.request_other(channel, name, data, self).await?;
+        if let Some(channel) = channel {
+            if success {
+                self.channel_success(channel)?;
+            } else {
+                self.channel_failure(channel)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_channel_open<H: Handler + Send, R: Reader>(
+        &mut self,
+        handler: &mut H,
+        r: &mut Decoder<R>,
+        msg: &OpenChannelMessage,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+    ) -> Result<(), H::Error> {
         match &msg.typ {
             ChannelType::Session => handler.channel_open_session(channel, reply, self).await,
             ChannelType::X11 {
@@ -4015,11 +4323,13 @@ impl Session {
             // sends it; written here as well, the handle's drop would send
             // a second, on which an OpenSSH client disconnects.
             ChannelType::ForwardedStreamLocal(_) | ChannelType::AgentForward => {
+                handler.channel_open_refused(&msg.raw_type, self).await?;
                 reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 Ok(())
             }
             ChannelType::Unknown { typ } => {
                 debug!("unknown channel type: {typ}");
+                handler.channel_open_refused(&msg.raw_type, self).await?;
                 if typ == "tun@openssh.com" {
                     // `server_request_tun` with `PermitTunnel no`, the
                     // default: a debug message before the refusal, and an

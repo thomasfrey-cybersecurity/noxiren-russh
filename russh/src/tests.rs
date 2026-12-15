@@ -1277,7 +1277,7 @@ pub(crate) mod raw_no_crypto {
         ));
     }
 
-    fn no_crypto_server_config() -> Arc<server::Config> {
+    pub(crate) fn no_crypto_server_config() -> Arc<server::Config> {
         let mut config = server::Config::default();
         config.inactivity_timeout = None;
         config.auth_rejection_time = Duration::from_millis(1);
@@ -1300,7 +1300,7 @@ pub(crate) mod raw_no_crypto {
         }
     }
 
-    async fn raw_client_no_crypto_kex(stream: &mut tokio::net::TcpStream) -> io::Result<()> {
+    pub(crate) async fn raw_client_no_crypto_kex(stream: &mut tokio::net::TcpStream) -> io::Result<()> {
         stream
             .write_all(&ssh_packet(&kexinit_payload("none")))
             .await?;
@@ -1382,7 +1382,7 @@ pub(crate) mod raw_no_crypto {
         Ok(packet[1..packet.len() - padding_len].to_vec())
     }
 
-    async fn read_ssh_id(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
+    pub(crate) async fn read_ssh_id(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
         let mut id = Vec::new();
         loop {
             let mut byte = [0];
