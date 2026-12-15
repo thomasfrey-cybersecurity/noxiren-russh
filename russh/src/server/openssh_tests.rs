@@ -48,6 +48,7 @@ struct Probe {
     shared: Arc<Mutex<Shared>>,
     defer_open: bool,
     prove: bool,
+    disconnect_open: bool,
 }
 
 impl Probe {
@@ -71,6 +72,17 @@ impl Handler for Probe {
     ) -> Result<(), Self::Error> {
         self.record(format!("open {}", channel.id()));
         self.shared.lock().unwrap().handle = Some(session.handle());
+        if self.disconnect_open {
+            // As sshd after `no-more-sessions@openssh.com`: the reply
+            // handle is dropped, and no refusal follows the disconnect.
+            session.disconnect(
+                Disconnect::ProtocolError,
+                "Possible attack: attempt to open a session after additional sessions disabled",
+                "",
+            )?;
+            drop(reply);
+            return Ok(());
+        }
         if self.defer_open {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -180,6 +192,7 @@ struct Options {
     client_id: &'static [u8],
     defer_open: bool,
     prove: bool,
+    disconnect_open: bool,
 }
 
 impl Default for Options {
@@ -188,6 +201,7 @@ impl Default for Options {
             client_id: b"SSH-2.0-OpenSSH_10.0p2 Debian-7",
             defer_open: false,
             prove: true,
+            disconnect_open: false,
         }
     }
 }
@@ -204,6 +218,7 @@ impl Raw {
             shared: shared.clone(),
             defer_open: options.defer_open,
             prove: options.prove,
+            disconnect_open: options.disconnect_open,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -769,4 +784,26 @@ fn terminal_modes_are_read_as_openssh_reads_them() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), modes.len());
+}
+
+#[tokio::test]
+async fn a_handler_that_ends_the_connection_at_an_open_answers_nothing_more() {
+    let mut raw = Raw::connect(Options {
+        disconnect_open: true,
+        ..Options::default()
+    })
+    .await;
+    let mut open = vec![OPEN];
+    encode_string(&mut open, b"session");
+    push_u32(&mut open, 0);
+    push_u32(&mut open, 1 << 21);
+    push_u32(&mut open, 32768);
+    raw.send(&open).await;
+    let packet = raw.recv().await;
+    assert_eq!(packet[0], DISCONNECT, "{packet:?}");
+    assert_eq!(
+        name_of(&packet[5..]),
+        b"Possible attack: attempt to open a session after additional sessions disabled"
+    );
+    raw.ended().await;
 }
