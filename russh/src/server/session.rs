@@ -164,10 +164,10 @@ pub enum Msg {
         pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     },
-    /// Grow a channel's receive window (see [`Config::manual_window`]).
+    /// Apply the window grants waiting for a channel (see
+    /// [`Config::manual_window`] and [`Handle::grant_window`]).
     WindowGrant {
         id: ChannelId,
-        bytes: u32,
     },
     /// Tell an OpenSSH client that the channel takes no more input.
     EndOfWrite {
@@ -198,7 +198,15 @@ pub struct Handle {
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     pub(crate) channel_buffer_size: usize,
+    /// The window grants not yet applied, per channel: a grant adds to
+    /// them, and only the first grant of a channel since its grants were
+    /// last applied queues a message, so the unbounded priority queue
+    /// holds at most one grant per channel.
+    pub(crate) window_grants: WindowGrants,
 }
+
+/// Window grants waiting for the session, per channel.
+pub(crate) type WindowGrants = Arc<std::sync::Mutex<HashMap<ChannelId, u32>>>;
 
 impl Handle {
     /// Send data to the session referenced by this handler.
@@ -253,10 +261,41 @@ impl Handle {
     /// opened), that is closing or closed, and when empty or when they would
     /// take the window past `u32::MAX`. Without `manual_window`, a grant adds
     /// to russh's own refills. Fails only if the session has ended.
+    ///
+    /// Grants made before the session applies them are joined into one,
+    /// their sum saturating at `u32::MAX`, so that a peer whose data a
+    /// handler grants window for faster than the session runs cannot grow
+    /// its queue.
     pub fn grant_window(&self, id: ChannelId, bytes: u32) -> Result<(), crate::SendError> {
-        self.priority_sender
-            .send(Msg::WindowGrant { id, bytes })
-            .map_err(|_| crate::SendError {})
+        if self.priority_sender.is_closed() {
+            return Err(crate::SendError {});
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let first = {
+            let mut grants = self
+                .window_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match grants.entry(id) {
+                std::collections::hash_map::Entry::Occupied(mut pending) => {
+                    let sum = pending.get().saturating_add(bytes);
+                    pending.insert(sum);
+                    false
+                }
+                std::collections::hash_map::Entry::Vacant(pending) => {
+                    pending.insert(bytes);
+                    true
+                }
+            }
+        };
+        if first {
+            self.priority_sender
+                .send(Msg::WindowGrant { id })
+                .map_err(|_| crate::SendError {})?;
+        }
+        Ok(())
     }
 
     /// Send `eow@openssh.com`, with which OpenSSH's sshd tells an OpenSSH
@@ -731,8 +770,16 @@ impl Session {
             Msg::ChannelOpenReply { pending, result } => {
                 self.finalize_channel_open_reply(pending, result)?;
             }
-            Msg::WindowGrant { id, bytes } => {
-                self.grant_window(id, bytes)?;
+            Msg::WindowGrant { id } => {
+                let bytes = self
+                    .sender
+                    .window_grants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                if let Some(bytes) = bytes {
+                    self.grant_window(id, bytes)?;
+                }
             }
             Msg::EndOfWrite { id } => {
                 self.end_of_write(id)?;
@@ -1929,6 +1976,7 @@ mod tests {
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
+            window_grants: WindowGrants::default(),
         };
 
         Session {
@@ -1982,6 +2030,38 @@ mod tests {
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }
+    }
+
+    /// Grants made before the session applies them join into one message
+    /// of their sum, saturating, so the priority queue holds at most one
+    /// grant per channel; an empty grant queues nothing, and a grant after
+    /// the session took the sum queues a message of its own.
+    #[test]
+    fn window_grants_of_a_channel_are_joined() {
+        let mut session = authenticated_session();
+        let handle = session.handle();
+        let channel = ChannelId(5);
+        handle.grant_window(channel, 0).unwrap();
+        assert!(session.priority_receiver.try_recv().is_err());
+        for _ in 0..1000 {
+            handle.grant_window(channel, 96 * 1024).unwrap();
+        }
+        handle.grant_window(ChannelId(6), 1).unwrap();
+        let first = session.priority_receiver.try_recv().unwrap();
+        assert!(matches!(first, Msg::WindowGrant { id } if id == channel));
+        let other = session.priority_receiver.try_recv().unwrap();
+        assert!(matches!(other, Msg::WindowGrant { id } if id == ChannelId(6)));
+        assert!(session.priority_receiver.try_recv().is_err());
+        let taken = handle.window_grants.lock().unwrap().remove(&channel);
+        assert_eq!(taken, Some(96 * 1024 * 1000));
+        for _ in 0..2 {
+            handle.grant_window(channel, u32::MAX).unwrap();
+        }
+        assert!(matches!(
+            session.priority_receiver.try_recv().unwrap(),
+            Msg::WindowGrant { id } if id == channel
+        ));
+        assert_eq!(handle.window_grants.lock().unwrap().get(&channel), Some(&u32::MAX));
     }
 
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {

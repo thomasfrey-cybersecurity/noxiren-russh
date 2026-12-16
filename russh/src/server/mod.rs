@@ -1436,6 +1436,7 @@ where
         priority_sender,
         sender,
         channel_buffer_size: config.channel_buffer_size,
+        window_grants: server::session::WindowGrants::default(),
     };
 
     let common = read_ssh_id(config, &mut stream).await?;

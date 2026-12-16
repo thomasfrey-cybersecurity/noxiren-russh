@@ -2587,6 +2587,7 @@ mod tests {
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
+            window_grants: Default::default(),
         };
 
         Session {
