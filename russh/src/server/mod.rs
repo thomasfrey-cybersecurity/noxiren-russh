@@ -241,8 +241,6 @@ pub enum AuthRejection {
     /// A signature whose algorithm is not the one the request names, or
     /// that does not verify.
     InvalidSignature,
-    /// A `keyboard-interactive` response that answers no request.
-    UnexpectedResponse,
 }
 
 /// The answer of [`Handler::auth_rejected`]. The request is rejected all the
@@ -358,8 +356,7 @@ pub trait Handler: Sized {
     /// method and whoever decided: the handler, through one of its `auth_*`
     /// methods, or russh itself, for a request it cannot accept (see
     /// [`AuthRejection`]). `user` and `method` are the bytes the client
-    /// sent; for [`AuthRejection::UnexpectedResponse`], the user name of the
-    /// last request and `keyboard-interactive`.
+    /// sent.
     ///
     /// This is the one place for what all rejections share, for example
     /// waiting as long as OpenSSH's sshd waits before it answers a failed
