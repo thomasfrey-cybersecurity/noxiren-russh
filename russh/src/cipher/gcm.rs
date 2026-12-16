@@ -112,6 +112,11 @@ impl<N: NonceSequence> super::OpeningKey for OpeningKey<N> {
         encrypted_packet_length.try_into().unwrap()
     }
 
+    // The length is sent apart; the rest fills blocks of 16 bytes.
+    fn aligned(&self, packet_length: usize) -> bool {
+        packet_length.is_multiple_of(16)
+    }
+
     fn tag_len(&self) -> usize {
         self.0.algorithm().tag_len()
     }

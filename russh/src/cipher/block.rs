@@ -184,6 +184,17 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
         }
     }
 
+    // The packet fills blocks of the cipher, with its length unless an
+    // EtM MAC sends the length apart.
+    fn aligned(&self, packet_length: usize) -> bool {
+        let covered = if self.mac.is_etm() {
+            packet_length
+        } else {
+            super::PACKET_LENGTH_LEN + packet_length
+        };
+        covered.is_multiple_of(C::iv_size())
+    }
+
     fn tag_len(&self) -> usize {
         self.mac.mac_len()
     }
@@ -353,13 +364,18 @@ mod tests {
         let bytes_read = runtime
             .block_on(async {
                 let (mut writer, mut reader) = tokio::io::duplex(64);
-                writer.write_all(&[0; 17]).await?;
+                // Four bytes of padding, the least a packet may have.
+                let mut packet = [0; 17];
+                packet[4] = 4;
+                writer.write_all(&packet).await?;
                 drop(writer);
                 crate::cipher::read(&mut reader, &mut buffer, &mut opening).await
             })
             .map_err(std::io::Error::other)?;
 
-        assert_eq!(bytes_read, 16);
+        // The length of the cloned state, 12, less the padding, and the
+        // length field: the 13 of the original state would be refused.
+        assert_eq!(bytes_read, 12);
         Ok(())
     }
 

@@ -74,6 +74,12 @@ impl super::OpeningKey for OpeningKey {
         )
     }
 
+    // The length is encrypted apart; the rest fills blocks of 8 bytes,
+    // the block size OpenSSH gives this cipher.
+    fn aligned(&self, packet_length: usize) -> bool {
+        packet_length.is_multiple_of(8)
+    }
+
     fn tag_len(&self) -> usize {
         chacha20_poly1305_openssh::TAG_LEN
     }

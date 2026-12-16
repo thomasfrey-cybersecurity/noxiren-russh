@@ -624,6 +624,109 @@ mod tests {
         }
     }
 
+    /// Asserts that the server ended the connection without a packet. The
+    /// bytes of the refused packet it did not read make its end a reset.
+    async fn assert_ended_without_a_packet(session: &mut RawSession, what: &str) {
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_packet(&mut session.stream),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the connection stayed open"));
+        match next {
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ),
+                "{what}: {e}"
+            ),
+            Ok(packet) => panic!("{what}: the server sent {packet:?}"),
+        }
+    }
+
+    /// A packet the way a peer frames it, with any padding length and
+    /// any length field, so that the framing checks can be reached.
+    fn framed(packet_length: u32, padding_length: u8, rest: &[u8]) -> Vec<u8> {
+        let mut packet = packet_length.to_be_bytes().to_vec();
+        packet.push(padding_length);
+        packet.extend_from_slice(rest);
+        packet
+    }
+
+    /// An `SSH_MSG_IGNORE` of `data`, as a payload.
+    fn ignore(data: &[u8]) -> Vec<u8> {
+        let mut payload = vec![crate::tests::raw_no_crypto::MSG_IGNORE];
+        encode_string(&mut payload, data);
+        payload
+    }
+
+    /// OpenSSH 10.0p1 (`packet.c`, `ssh_packet_read_poll2`) answers an
+    /// authenticated packet with less than four bytes of padding with
+    /// `SSH_MSG_DISCONNECT` and waits until it is written: before the key
+    /// exchange as after it.
+    #[tokio::test]
+    async fn too_little_padding_is_answered_like_openssh() {
+        for exchanged in [false, true] {
+            let mut session = if exchanged {
+                RawSession::connect().await
+            } else {
+                RawSession::connect_without_kex().await
+            };
+            // 4 + 1 + 8 + 3 = 16 bytes: whole blocks, three of padding.
+            let payload = ignore(b"abc");
+            assert_eq!(payload.len(), 8);
+            let mut rest = payload.clone();
+            rest.extend_from_slice(&[0; 3]);
+            session.stream.write_all(&framed(12, 3, &rest)).await.unwrap();
+
+            let disconnect = read_packet(&mut session.stream).await.unwrap();
+            let mut expected = vec![msg::DISCONNECT];
+            expected.extend_from_slice(&(crate::Disconnect::ProtocolError as u32).to_be_bytes());
+            encode_string(&mut expected, b"Corrupted padlen 3 on input.");
+            encode_string(&mut expected, b"");
+            assert_eq!(disconnect, expected, "exchanged: {exchanged}");
+            assert_closed_without_a_packet(&mut session, "after the disconnect").await;
+            assert!(matches!(
+                session.result().await,
+                crate::tests::raw_no_crypto::ServerSignal::ProtocolError { .. }
+            ));
+        }
+    }
+
+    /// OpenSSH ends the connection without a packet on a length that does
+    /// not fill whole blocks ("padding error") or that leaves no room for
+    /// the padding length and four bytes of padding ("Bad packet length"):
+    /// its `DISCONNECT` is queued, but the process ends before it is sent.
+    #[tokio::test]
+    async fn a_length_openssh_refuses_closes_the_connection() {
+        // 4 + 10 = 14 bytes: no whole blocks of 8.
+        let misaligned = {
+            let mut rest = ignore(b"");
+            rest.extend_from_slice(&[0; 4]);
+            framed(10, 4, &rest)
+        };
+        // 4 + 4 = 8 bytes: whole blocks, but no room for four of padding.
+        let short = framed(4, 0, &[0; 3]);
+        for (exchanged, packet, what) in [
+            (false, &misaligned, "misaligned before the exchange"),
+            (true, &misaligned, "misaligned"),
+            (true, &short, "short"),
+        ] {
+            let mut session = if exchanged {
+                RawSession::connect().await
+            } else {
+                RawSession::connect_without_kex().await
+            };
+            session.stream.write_all(packet).await.unwrap();
+            assert_ended_without_a_packet(&mut session, what).await;
+            assert!(matches!(
+                session.result().await,
+                crate::tests::raw_no_crypto::ServerSignal::ProtocolError { .. }
+            ));
+        }
+    }
+
     /// The client sees the connection close, with no `USERAUTH_FAILURE` and
     /// no `DISCONNECT` before it.
     #[tokio::test]

@@ -143,6 +143,10 @@ pub enum Error {
     #[error("Bad packet size: {0}")]
     PacketSize(usize),
 
+    /// An authenticated packet with less than four bytes of padding.
+    #[error("Corrupted padlen {0} on input.")]
+    PaddingLength(usize),
+
     /// Message received/sent on unopened channel.
     #[error("Channel not open")]
     WrongChannel,

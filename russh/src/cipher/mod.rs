@@ -238,6 +238,12 @@ pub(crate) trait OpeningKey {
 
     fn decrypt_packet_length(&self, seqn: u32, encrypted_packet_length: &[u8]) -> [u8; 4];
 
+    /// Whether a packet of `packet_length` fills whole blocks of the
+    /// cipher, as OpenSSH's `ssh_packet_read_poll2` requires before it
+    /// reads the rest: the length field counts where it is encrypted with
+    /// the packet, not where it is sent apart (AEAD and EtM).
+    fn aligned(&self, packet_length: usize) -> bool;
+
     fn tag_len(&self) -> usize;
 
     fn open<'a>(&mut self, seqn: u32, ciphertext_and_tag: &'a mut [u8]) -> Result<&'a [u8], Error>;
@@ -356,6 +362,14 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
                 return Err(Error::PacketSize(len));
             }
 
+            // OpenSSH ends the connection without a word on a length below
+            // a padding length byte and four bytes of padding, or one that
+            // does not fill whole blocks ("Bad packet length", "padding
+            // error"; its DISCONNECT is queued but never sent).
+            if len < PADDING_LENGTH_LEN + MINIMUM_PADDING_LEN || !cipher.aligned(len) {
+                return Err(Error::PacketSize(len));
+            }
+
             // A valid packet (with its MAC tag) can never be shorter than the
             // block we already read to probe it; a smaller value would shrink
             // the buffer below `l` below and panic on the `buffer.buffer[l..]`
@@ -387,6 +401,12 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
 
     let padding_length = *plaintext.first().to_owned().unwrap_or(&0) as usize;
     trace!("reading, padding_length {padding_length:?}");
+    // OpenSSH refuses less than the four bytes of padding RFC 4253
+    // requires once the packet is authenticated, and tells the peer
+    // ("Corrupted padlen").
+    if padding_length < MINIMUM_PADDING_LEN {
+        return Err(Error::PaddingLength(padding_length));
+    }
     let plaintext_end = plaintext
         .len()
         .checked_sub(padding_length)
@@ -413,6 +433,8 @@ const MAXIMUM_PACKET_LEN_BASELINE: usize = 256 * 1024;
 const CHANNEL_DATA_PACKET_OVERHEAD: usize = 1 + 4 + 4;
 const CHANNEL_EXTENDED_DATA_PACKET_OVERHEAD: usize = CHANNEL_DATA_PACKET_OVERHEAD + 4;
 const PADDING_LENGTH_LEN: usize = 1;
+// RFC 4253, section 6: at least four bytes of padding.
+const MINIMUM_PADDING_LEN: usize = 4;
 // SSH requires at least four bytes of padding; with 16-byte blocks, that means
 // a full-size channel packet can need up to 19 bytes of transport padding.
 const MAXIMUM_PADDING_LEN: usize = 19;
