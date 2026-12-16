@@ -258,14 +258,14 @@ impl Handle {
     ///
     /// Grants are ignored for a channel that is not open yet (grant after
     /// accepting a channel, or after the client confirmed one the server
-    /// opened), that is closing or closed, and when empty or when they would
-    /// take the window past `u32::MAX`. Without `manual_window`, a grant adds
-    /// to russh's own refills. Fails only if the session has ended.
+    /// opened), that is closing or closed, and when empty; a grant that
+    /// would take the window past `u32::MAX` grows it to `u32::MAX`. Without
+    /// `manual_window`, a grant adds to russh's own refills. Fails only if
+    /// the session has ended.
     ///
-    /// Grants made before the session applies them are joined into one,
-    /// their sum saturating at `u32::MAX`, so that a peer whose data a
-    /// handler grants window for faster than the session runs cannot grow
-    /// its queue.
+    /// Grants made before the session applies them are joined into one, so
+    /// that a peer whose data a handler grants window for faster than the
+    /// session runs cannot grow its queue.
     pub fn grant_window(&self, id: ChannelId, bytes: u32) -> Result<(), crate::SendError> {
         if self.priority_sender.is_closed() {
             return Err(crate::SendError {});
@@ -777,8 +777,16 @@ impl Session {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&id);
-                if let Some(bytes) = bytes {
-                    self.grant_window(id, bytes)?;
+                // Joined grants are applied up to the largest window: one
+                // that does not fit whole is not lost whole.
+                let room = self
+                    .common
+                    .encrypted
+                    .as_ref()
+                    .and_then(|enc| enc.channels.get(&id))
+                    .map(|channel| u32::MAX - channel.sender_window_size);
+                if let (Some(bytes), Some(room)) = (bytes, room) {
+                    self.grant_window(id, bytes.min(room))?;
                 }
             }
             Msg::EndOfWrite { id } => {

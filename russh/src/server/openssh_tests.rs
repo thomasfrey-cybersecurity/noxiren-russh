@@ -1029,3 +1029,26 @@ async fn a_handler_that_ends_the_connection_at_an_open_answers_nothing_more() {
     );
     raw.ended().await;
 }
+
+/// Grants made through a handle before the session runs go out as one
+/// adjustment of their sum, and a sum past the largest window grows the
+/// window to it.
+#[tokio::test]
+async fn grants_made_before_the_session_runs_go_out_as_one() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    let handle = raw.handle();
+    for _ in 0..1000 {
+        handle.grant_window(ChannelId(channel), 7).unwrap();
+    }
+    assert_eq!(raw.recv().await, message(WINDOW_ADJUST, &[channel, 7000]));
+    raw.silent().await;
+    for _ in 0..2 {
+        handle.grant_window(ChannelId(channel), u32::MAX).unwrap();
+    }
+    let room = u32::MAX - GRANT - 7000;
+    assert_eq!(raw.recv().await, message(WINDOW_ADJUST, &[channel, room]));
+    handle.grant_window(ChannelId(channel), 1).unwrap();
+    raw.silent().await;
+}
