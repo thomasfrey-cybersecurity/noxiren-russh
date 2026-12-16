@@ -629,6 +629,53 @@ async fn a_client_may_take_no_packets() {
     assert_eq!(raw.open(1).await, 1);
 }
 
+/// The data of a channel queued back to back goes out as one message, as
+/// `sshd` sends in one what a command wrote while it was busy: up to the
+/// packet `sshd` sends at most, and never across a change of stream or of
+/// message.
+#[tokio::test]
+async fn data_queued_back_to_back_goes_out_together() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    raw.exec(0).await;
+    let handle = raw.handle();
+    let send = |data: &'static [u8]| handle.data(ChannelId(0), bytes::Bytes::from_static(data));
+    // Without window the first is held, and what follows waits in the queue.
+    send(b"a").await.unwrap();
+    raw.silent().await;
+    for piece in [b"b".as_slice(), b"c", b"d"] {
+        send(piece).await.unwrap();
+    }
+    handle
+        .extended_data(ChannelId(0), 1, bytes::Bytes::from_static(b"e"))
+        .await
+        .unwrap();
+    send(b"f").await.unwrap();
+    let large = vec![b'g'; 20_000];
+    for _ in 0..2 {
+        handle
+            .data(ChannelId(0), bytes::Bytes::from(large.clone()))
+            .await
+            .unwrap();
+    }
+    handle.eof(ChannelId(0)).await.unwrap();
+    raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
+    let shown = |kind: u8, numbers: &[u32], data: &[u8]| {
+        let mut shown = message(kind, numbers);
+        encode_string(&mut shown, data);
+        shown
+    };
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"a"));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"bcd"));
+    assert_eq!(raw.recv().await, shown(EXTENDED_DATA, &[0, 1], b"e"));
+    // The first large piece joins the last small one; the second would
+    // pass the packet.
+    let joined = [b"f".as_slice(), &large].concat();
+    assert_eq!(raw.recv().await, shown(DATA, &[0], &joined));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], &large));
+    assert_eq!(raw.recv().await, message(EOF, &[0]));
+}
+
 #[tokio::test]
 async fn end_of_write_goes_to_recent_openssh_clients_only() {
     let mut raw = Raw::connect(Options::default()).await;

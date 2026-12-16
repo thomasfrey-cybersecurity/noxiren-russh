@@ -827,6 +827,9 @@ impl Session {
             // window adjustment can release the queued data.
             if !self.kex.active() && !self.common.has_any_pending_data() {
                 let mut drained = 0;
+                // With `openssh_connection`, the data of a channel queued
+                // back to back goes out as one piece.
+                let mut joined = Joined::default();
                 while drained < MAX_MESSAGES_PER_BATCH {
                     // Only Empty/Disconnected end the drain; both mean "nothing
                     // more to hand off right now", so treat them the same.
@@ -837,11 +840,23 @@ impl Session {
                             Err(_) => break,
                         },
                     };
-                    self.dispatch_msg(msg)?;
                     drained += 1;
-                    if self.common.has_any_pending_data() {
+                    let ready = if self.common.config.openssh_connection {
+                        joined.take(msg)
+                    } else {
+                        [Some(msg), None]
+                    };
+                    let mut dispatched = false;
+                    for msg in ready.into_iter().flatten() {
+                        self.dispatch_msg(msg)?;
+                        dispatched = true;
+                    }
+                    if dispatched && self.common.has_any_pending_data() {
                         break;
                     }
+                }
+                if let Some(held) = joined.finish() {
+                    self.dispatch_msg(held)?;
                 }
                 if drained > 0 {
                     self.flush()?;
@@ -2322,5 +2337,63 @@ mod tests {
         assert_eq!(rekey_pending_bound(1024, 0), 2048);
         assert_eq!(rekey_pending_bound(1024, 5000), 10000);
         assert_eq!(rekey_pending_bound(u32::MAX, u64::MAX / 2 + 1), u64::MAX);
+    }
+}
+
+/// The most channel data joined into one piece: the packet `sshd` sends a
+/// session at most (`CHAN_SES_PACKET_DEFAULT`).
+const JOINED_MAX: usize = 32 * 1024;
+
+/// The data of one channel queued back to back, joined as `sshd` takes in
+/// one read what a command wrote to its pipe while `sshd` was busy
+/// ([`Config::openssh_connection`]).
+#[derive(Default)]
+struct Joined {
+    /// The channel, the stream (`None` for data, else the extended type)
+    /// and the pieces so far.
+    held: Option<(ChannelId, Option<u32>, Vec<bytes::Bytes>, usize)>,
+}
+
+impl Joined {
+    /// Takes `msg`: what goes out now, in order. Data is held to be
+    /// joined; what was held goes out before anything that is not joined
+    /// to it.
+    fn take(&mut self, msg: Msg) -> [Option<Msg>; 2] {
+        let (id, ext, data) = match msg {
+            Msg::Channel(id, ChannelMsg::Data { data }) => (id, None, data),
+            Msg::Channel(id, ChannelMsg::ExtendedData { ext, data }) => (id, Some(ext), data),
+            msg => return [self.finish(), Some(msg)],
+        };
+        if let Some((held_id, held_ext, pieces, len)) = &mut self.held
+            && *held_id == id
+            && *held_ext == ext
+            && *len + data.len() <= JOINED_MAX
+        {
+            *len += data.len();
+            pieces.push(data);
+            return [None, None];
+        }
+        let before = self.finish();
+        let len = data.len();
+        self.held = Some((id, ext, vec![data], len));
+        [before, None]
+    }
+
+    /// What is held, as one message.
+    fn finish(&mut self) -> Option<Msg> {
+        let (id, ext, pieces, len) = self.held.take()?;
+        let data = if pieces.len() == 1 {
+            pieces.into_iter().next().unwrap_or_default()
+        } else {
+            let mut data = bytes::BytesMut::with_capacity(len);
+            for piece in pieces {
+                data.extend_from_slice(&piece);
+            }
+            data.freeze()
+        };
+        Some(match ext {
+            None => Msg::Channel(id, ChannelMsg::Data { data }),
+            Some(ext) => Msg::Channel(id, ChannelMsg::ExtendedData { ext, data }),
+        })
     }
 }
