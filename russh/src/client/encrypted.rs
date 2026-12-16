@@ -914,6 +914,11 @@ impl Session {
                     pending_eof: false,
                     pending_close: false,
                     local_close_sent: false,
+                    peer_close_received: false,
+                    window_opened: true,
+                    window_exceeded: 0,
+                    peer_eof_received: false,
+                    takes_no_packets: false,
                 };
 
                 let (channel, channel_ref) = Channel::new(

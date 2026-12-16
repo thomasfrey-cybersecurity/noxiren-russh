@@ -30,8 +30,81 @@ pub struct Session {
     /// `begin_rekey`.
     pub(crate) pending_limit: u64,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
+    /// Numbers of the channels the client opened and the handler has not
+    /// answered yet ([`Config::openssh_connection`]).
+    pub(crate) reserved_channels: std::collections::BTreeSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
+}
+
+/// The software and version a client's identification names, after
+/// "SSH-2.0-", which OpenSSH's `compat_banner` matches.
+fn client_software(client_id: &[u8]) -> &[u8] {
+    client_id
+        .splitn(3, |byte| *byte == b'-')
+        .nth(2)
+        .unwrap_or_default()
+}
+
+/// Whether sshd counts the client as a recent OpenSSH (`SSH_NEW_OPENSSH` in
+/// OpenSSH's `compat.c`): it alone gets `eow@openssh.com`.
+pub(crate) fn recent_openssh(client_id: &[u8]) -> bool {
+    let software = client_software(client_id);
+    software.starts_with(b"OpenSSH")
+        && ![b"OpenSSH_2".as_slice(), b"OpenSSH_3", b"OpenSSH_4"]
+            .iter()
+            .any(|old| software.starts_with(old))
+}
+
+/// Whether sshd lets the client send extended data after its end of file
+/// (`SSH_BUG_EXTEOF` in OpenSSH's `compat.c`).
+pub(crate) fn extended_data_after_eof(client_id: &[u8]) -> bool {
+    let software = client_software(client_id);
+    [
+        b"OpenSSH_2.".as_slice(),
+        b"OpenSSH_3.0",
+        b"OpenSSH_3.1",
+        b"Sun_SSH_1.0",
+    ]
+    .iter()
+    .any(|old| software.starts_with(old))
+}
+
+/// The clients sshd does not announce its host keys to, since they cannot
+/// cope with it (`SSH_BUG_HOSTKEYS` in OpenSSH's `compat.c`).
+fn spared_host_keys(client_id: &[u8]) -> bool {
+    const SPARED: [&[u8]; 12] = [
+        b"Cisco-1.",
+        b"TeraTerm SSH",
+        b"TTSSH/1.5.",
+        b"TTSSH/2.1",
+        b"TTSSH/2.2",
+        b"TTSSH/2.3",
+        b"TTSSH/2.4",
+        b"TTSSH/2.5",
+        b"TTSSH/2.6",
+        b"TTSSH/2.70",
+        b"TTSSH/2.71",
+        b"TTSSH/2.72",
+    ];
+    let software = client_software(client_id);
+    SPARED.iter().any(|name| software.starts_with(name))
+}
+
+/// Write the `hostkeys-00@openssh.com` announcement of `keys`, if any.
+fn write_host_keys(keys: &[crate::keys::PrivateKey], write: &mut Vec<u8>) -> Result<(), Error> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    push_packet!(write, {
+        msg::GLOBAL_REQUEST.encode(write)?;
+        "hostkeys-00@openssh.com".encode(write)?;
+        0u8.encode(write)?;
+        for key in keys {
+            key.public_key().to_bytes()?.encode(write)?;
+        }
+    });
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -95,6 +168,10 @@ pub enum Msg {
     WindowGrant {
         id: ChannelId,
         bytes: u32,
+    },
+    /// Tell an OpenSSH client that the channel takes no more input.
+    EndOfWrite {
+        id: ChannelId,
     },
 }
 
@@ -180,6 +257,15 @@ impl Handle {
         self.priority_sender
             .send(Msg::WindowGrant { id, bytes })
             .map_err(|_| crate::SendError {})
+    }
+
+    /// Send `eow@openssh.com`, with which OpenSSH's sshd tells an OpenSSH
+    /// client that the program behind a channel reads no more input.
+    pub async fn end_of_write(&self, id: ChannelId) -> Result<(), ()> {
+        self.sender
+            .send(Msg::EndOfWrite { id })
+            .await
+            .map_err(|_| ())
     }
 
     /// Send success to the session referenced by this handler.
@@ -520,7 +606,7 @@ impl Session {
     /// Dispatch a single message received on the session's internal channel
     /// (sent via [`Handle`]). Shared by the `select!` receiver arm and the
     /// pre-`select!` backlog drain so the two can't drift apart.
-    fn dispatch_msg(&mut self, msg: Msg) -> Result<(), Error> {
+    pub(crate) fn dispatch_msg(&mut self, msg: Msg) -> Result<(), Error> {
         match msg {
             Msg::Channel(id, ChannelMsg::Data { data }) => {
                 self.data(id, data)?;
@@ -646,9 +732,10 @@ impl Session {
                 self.finalize_channel_open_reply(pending, result)?;
             }
             Msg::WindowGrant { id, bytes } => {
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.grant_window(id, bytes)?;
-                }
+                self.grant_window(id, bytes)?;
+            }
+            Msg::EndOfWrite { id } => {
+                self.end_of_write(id)?;
             }
             other => {
                 // should be unreachable, since the receiver only gets
@@ -989,11 +1076,34 @@ impl Session {
             // Tearing down: get the queued packets (incl. DISCONNECT) out in
             // order, kex or not.
             let is_rekeying = self.kex.active() && !self.common.disconnected;
-            if enc.flush(
+            let mut wants_rekey = enc.flush(
                 &self.common.config.as_ref().limits,
                 &mut self.common.packet_writer,
                 is_rekeying,
-            )? && self.kex == SessionKexState::Idle
+            )?;
+            if self.common.config.openssh_connection
+                && !is_rekeying
+                && !self.common.disconnected
+                && matches!(enc.state, EncryptedState::InitCompression)
+            {
+                // USERAUTH_SUCCESS is out. sshd compresses from here on and
+                // announces its host keys without waiting for the client.
+                if enc.server_compression.is_deferred() {
+                    enc.server_compression
+                        .init_compress(self.common.packet_writer.compress());
+                }
+                enc.state = EncryptedState::Authenticated;
+                if !spared_host_keys(&self.common.remote_sshid) && !self.common.config.keys.is_empty() {
+                    write_host_keys(&self.common.config.keys, &mut enc.write)?;
+                    wants_rekey |= enc.flush(
+                        &self.common.config.as_ref().limits,
+                        &mut self.common.packet_writer,
+                        is_rekeying,
+                    )?;
+                }
+            }
+            if wants_rekey
+                && self.kex == SessionKexState::Idle
                 && Self::automatic_rekey_eligible(&enc.state)
             {
                 debug!("starting rekeying");
@@ -1180,6 +1290,7 @@ impl Session {
         pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
+        self.reserved_channels.remove(&pending.sender_channel);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -1231,6 +1342,36 @@ impl Session {
                 reason.code().encode(&mut enc.write)?;
                 description.encode(&mut enc.write)?;
                 language.encode(&mut enc.write)?;
+            })
+        }
+        Ok(())
+    }
+
+    /// Grow a channel's receive window, as [`Handle::grant_window`] does, in
+    /// order with what the handler sends on this session.
+    pub fn grant_window(&mut self, channel: ChannelId, bytes: u32) -> Result<(), Error> {
+        match self.common.encrypted {
+            Some(ref mut enc) => enc.grant_window(channel, bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// Send `eow@openssh.com` (see [`Handle::end_of_write`]): with
+    /// [`Config::openssh_connection`] only to a recent OpenSSH client, as
+    /// sshd, and only while the client's input to the channel is open.
+    pub fn end_of_write(&mut self, channel: ChannelId) -> Result<(), Error> {
+        if self.common.config.openssh_connection && !recent_openssh(&self.common.remote_sshid) {
+            return Ok(());
+        }
+        if let Some(ref mut enc) = self.common.encrypted
+            && enc.may_end_write(channel)
+            && let Some(channel) = enc.channels.get(&channel)
+        {
+            push_packet!(enc.write, {
+                msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
+                channel.recipient_channel.encode(&mut enc.write)?;
+                "eow@openssh.com".encode(&mut enc.write)?;
+                0u8.encode(&mut enc.write)?;
             })
         }
         Ok(())
@@ -1323,18 +1464,11 @@ impl Session {
     }
 
     pub(crate) fn announce_host_keys(&mut self) -> Result<(), Error> {
-        if self.common.config.keys.is_empty() {
+        if self.common.config.openssh_connection && spared_host_keys(&self.common.remote_sshid) {
             return Ok(());
         }
         if let Some(ref mut enc) = self.common.encrypted {
-            push_packet!(enc.write, {
-                msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
-                "hostkeys-00@openssh.com".encode(&mut enc.write)?;
-                0u8.encode(&mut enc.write)?;
-                for key in &self.common.config.keys {
-                    key.public_key().to_bytes()?.encode(&mut enc.write)?;
-                }
-            })
+            write_host_keys(&self.common.config.keys, &mut enc.write)?;
         }
         Ok(())
     }
@@ -1520,6 +1654,9 @@ impl Session {
                 return Err(Error::Inconsistent);
             }
 
+            if self.common.config.openssh_connection {
+                enc.number_next_channel_lowest(&self.reserved_channels);
+            }
             let sender_channel = enc.new_channel(
                 self.common.config.window_size,
                 self.common.config.maximum_packet_size,
@@ -1832,6 +1969,7 @@ mod tests {
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
+            reserved_channels: Default::default(),
             pending_limit: 0,
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
@@ -2064,6 +2202,12 @@ mod tests {
             pending_data: VecDeque::new(),
             pending_eof: false,
             pending_close: false,
+            local_close_sent: false,
+            peer_close_received: false,
+            window_opened: true,
+            window_exceeded: 0,
+            peer_eof_received: false,
+            takes_no_packets: false,
         }
     }
 

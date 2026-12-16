@@ -60,6 +60,8 @@ mod kex;
 mod session;
 pub use self::session::*;
 mod encrypted;
+#[cfg(test)]
+mod openssh_tests;
 
 /// Configuration of a server.
 pub struct Config {
@@ -126,6 +128,40 @@ pub struct Config {
     /// `Channel` buffers at most `channel_buffer_size` messages whatever their
     /// size, so a `Channel` user still has to keep reading it.
     pub manual_window: bool,
+    /// Treat the connection protocol as OpenSSH's sshd does. Disabled by
+    /// default.
+    ///
+    /// If active:
+    /// - the host keys are announced (`hostkeys-00@openssh.com`) right behind
+    ///   `SSH_MSG_USERAUTH_SUCCESS`, except to the clients sshd spares;
+    /// - a channel opened by the client gets the lowest number not in use,
+    ///   from 0, and keeps it until both sides sent
+    ///   `SSH_MSG_CHANNEL_CLOSE`;
+    /// - the client's `SSH_MSG_CHANNEL_CLOSE` is not answered by russh:
+    ///   [`Handler::channel_close`] is called and the application closes the
+    ///   channel when its program ended. The application closes every channel
+    ///   exactly once, as its last message for it, and grants no window after
+    ///   it, since the number is used again;
+    /// - the application answers the client's channel opens in the handler
+    ///   method, before it returns: a channel request that comes before the
+    ///   answer is ignored, as sshd ignores it for a channel still connecting;
+    /// - a message for a channel that does not exist, or that cannot be
+    ///   parsed, ends the connection with sshd's text
+    ///   ([`Handler::protocol_error`]);
+    /// - what the client sends on a channel after the application closed it
+    ///   is ignored, as is channel data after the client's own close
+    ///   ([`Handler::channel_message_ignored`]);
+    /// - a peer may announce a maximum packet size of zero; nothing is sent
+    ///   to it;
+    /// - [`Handle::end_of_write`] sends `eow@openssh.com` only to the clients
+    ///   sshd sends it to;
+    /// - with `manual_window`, channel data is taken as sshd takes it:
+    ///   extended data and the data of a session whose window was never
+    ///   opened ([`ChannelOpenHandle::accept_with_window`]) or of a packet
+    ///   above the maximum are dropped, data after the client's end of file is
+    ///   counted and dropped, and data past the window ends the connection
+    ///   once it exceeds a tenth of [`Config::window_size`].
+    pub openssh_connection: bool,
 }
 
 impl Default for Config {
@@ -154,6 +190,7 @@ impl Default for Config {
             keepalive_max: 3,
             nodelay: false,
             manual_window: false,
+            openssh_connection: false,
         }
     }
 }
@@ -182,6 +219,7 @@ impl Debug for Config {
             .field("keepalive_interval", &self.keepalive_interval)
             .field("keepalive_max", &self.keepalive_max)
             .field("manual_window", &self.manual_window)
+            .field("openssh_connection", &self.openssh_connection)
             .finish()
     }
 }
@@ -1037,6 +1075,78 @@ pub trait Handler: Sized {
         async { Ok(None) }
     }
 
+    /// Called for a request that russh does not handle itself: on a channel
+    /// (`channel` is `Some`), a request of a type russh does not know and an
+    /// `env` request whose name or value is not UTF-8; without a channel, a
+    /// global request whose name is not UTF-8 (the others reach
+    /// [`Handler::global_request`]).
+    ///
+    /// `name` is the request's name as it came, and `data` the
+    /// request-specific data that follows the want-reply flag. Return whether
+    /// the request succeeded; russh replies if the client wants it. The
+    /// default implementation refuses every request.
+    #[allow(unused_variables)]
+    fn request_other(
+        &mut self,
+        channel: Option<ChannelId>,
+        name: &[u8],
+        data: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Called when the client opens a channel of a type that russh refuses
+    /// itself, before it does. `channel_type` is the type as it came.
+    #[allow(unused_variables)]
+    fn channel_open_refused(
+        &mut self,
+        channel_type: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Called when the client asks the server to prove the possession of
+    /// `count` host keys (`hostkeys-prove-00@openssh.com`), all of them the
+    /// server's, with one signature each. The client may name a key any
+    /// number of times: return false to refuse the work.
+    #[allow(unused_variables)]
+    fn host_keys_prove(
+        &mut self,
+        count: usize,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        async { Ok(true) }
+    }
+
+    /// Called for a message [`Config::openssh_connection`] lets pass without
+    /// effect, as sshd does: a message for a channel the application closed
+    /// or has not answered the open of, a window adjustment for a channel
+    /// that does not exist, and channel data sshd drops. `channel` is the
+    /// number the message names and `message` the whole message as it came,
+    /// its type first.
+    #[allow(unused_variables)]
+    fn channel_message_ignored(
+        &mut self,
+        channel: u32,
+        message: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Called before [`Config::openssh_connection`] ends the connection for
+    /// what the client sent, with the text of the `SSH_MSG_DISCONNECT`.
+    #[allow(unused_variables)]
+    fn protocol_error(
+        &mut self,
+        description: &str,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Override when enabling the `diffie-hellman-group-exchange-*` key exchange methods.
     ///
     /// Should return a Diffie-Hellman group with a safe prime whose length is
@@ -1334,6 +1444,7 @@ where
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
+        reserved_channels: Default::default(),
         pending_limit: 0,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),

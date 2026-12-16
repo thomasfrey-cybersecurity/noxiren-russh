@@ -1,0 +1,772 @@
+//! [`Config::openssh_connection`]: the connection protocol as OpenSSH's sshd
+//! speaks it. The expectations are sshd 10.0's answers to the same packets,
+//! recorded with a raw client.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use byteorder::{BigEndian, ByteOrder};
+use tokio::io::AsyncWriteExt;
+
+use super::*;
+use crate::tests::raw_no_crypto::{
+    encode_string, no_crypto_server_config, push_u32, raw_client_no_crypto_kex, read_packet,
+    read_ssh_id, ssh_packet,
+};
+
+const DISCONNECT: u8 = 1;
+const SERVICE_REQUEST: u8 = 5;
+const USERAUTH_REQUEST: u8 = 50;
+const USERAUTH_SUCCESS: u8 = 52;
+const GLOBAL_REQUEST: u8 = 80;
+const REQUEST_FAILURE: u8 = 82;
+const OPEN: u8 = 90;
+const OPEN_CONFIRMATION: u8 = 91;
+const OPEN_FAILURE: u8 = 92;
+const WINDOW_ADJUST: u8 = 93;
+const DATA: u8 = 94;
+const EXTENDED_DATA: u8 = 95;
+const EOF: u8 = 96;
+const CLOSE: u8 = 97;
+const REQUEST: u8 = 98;
+const SUCCESS: u8 = 99;
+const FAILURE: u8 = 100;
+
+/// The window the handler grants when a program starts.
+const GRANT: u32 = 100;
+/// `Config::window_size` of these tests: a tenth of it may be exceeded.
+const WINDOW_MAX: u32 = 1000;
+
+#[derive(Default)]
+struct Shared {
+    events: Vec<String>,
+    handle: Option<Handle>,
+}
+
+#[derive(Clone)]
+struct Probe {
+    shared: Arc<Mutex<Shared>>,
+    defer_open: bool,
+    prove: bool,
+}
+
+impl Probe {
+    fn record(&self, event: String) {
+        self.shared.lock().unwrap().events.push(event);
+    }
+}
+
+impl Handler for Probe {
+    type Error = crate::Error;
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("open {}", channel.id()));
+        self.shared.lock().unwrap().handle = Some(session.handle());
+        if self.defer_open {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                reply.accept_with_window(0).await;
+            });
+        } else {
+            reply.accept_with_window(0).await;
+        }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.grant_window(channel, GRANT)?;
+        session.channel_success(channel)
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("data {channel} {}", data.len()));
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("eof {channel}"));
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("close {channel}"));
+        Ok(())
+    }
+
+    async fn request_other(
+        &mut self,
+        channel: Option<ChannelId>,
+        name: &[u8],
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.record(format!("request {channel:?} {name:?} {data:?}"));
+        Ok(false)
+    }
+
+    async fn channel_open_refused(
+        &mut self,
+        channel_type: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("refused {channel_type:?}"));
+        Ok(())
+    }
+
+    async fn host_keys_prove(
+        &mut self,
+        count: usize,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.record(format!("prove {count}"));
+        Ok(self.prove)
+    }
+
+    async fn channel_message_ignored(
+        &mut self,
+        channel: u32,
+        message: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("ignored {channel} {} {}", message[0], message.len()));
+        Ok(())
+    }
+
+    async fn protocol_error(
+        &mut self,
+        description: &str,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("error {description}"));
+        Ok(())
+    }
+}
+
+struct Raw {
+    stream: tokio::net::TcpStream,
+    shared: Arc<Mutex<Shared>>,
+    /// What came before the expected packet and was skipped.
+    host_keys: usize,
+}
+
+struct Options {
+    client_id: &'static [u8],
+    defer_open: bool,
+    prove: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            client_id: b"SSH-2.0-OpenSSH_10.0p2 Debian-7",
+            defer_open: false,
+            prove: true,
+        }
+    }
+}
+
+impl Raw {
+    async fn connect(options: Options) -> Self {
+        let mut config = Arc::try_unwrap(no_crypto_server_config()).unwrap();
+        config.openssh_connection = true;
+        config.manual_window = true;
+        config.window_size = WINDOW_MAX;
+        let config = Arc::new(config);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let probe = Probe {
+            shared: shared.clone(),
+            defer_open: options.defer_open,
+            prove: options.prove,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let running = run_stream(config, socket, probe).await.unwrap();
+            let _ = running.await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(options.client_id).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        read_ssh_id(&mut stream).await.unwrap();
+        let _kexinit = read_packet(&mut stream).await.unwrap();
+        raw_client_no_crypto_kex(&mut stream).await.unwrap();
+        let mut raw = Self {
+            stream,
+            shared,
+            host_keys: 0,
+        };
+        let mut service = vec![SERVICE_REQUEST];
+        encode_string(&mut service, b"ssh-userauth");
+        raw.send(&service).await;
+        raw.recv().await;
+        let mut auth = vec![USERAUTH_REQUEST];
+        encode_string(&mut auth, b"test");
+        encode_string(&mut auth, b"ssh-connection");
+        encode_string(&mut auth, b"none");
+        raw.send(&auth).await;
+        assert_eq!(raw.recv().await[0], USERAUTH_SUCCESS);
+        raw
+    }
+
+    async fn send(&mut self, payload: &[u8]) {
+        self.stream.write_all(&ssh_packet(payload)).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
+    /// The next packet, past the host key announcement.
+    async fn recv(&mut self) -> Vec<u8> {
+        loop {
+            let packet = tokio::time::timeout(Duration::from_secs(3), read_packet(&mut self.stream))
+                .await
+                .expect("no packet")
+                .expect("connection ended");
+            if packet[0] == GLOBAL_REQUEST && name_of(&packet[1..]) == b"hostkeys-00@openssh.com"
+            {
+                self.host_keys += 1;
+                continue;
+            }
+            return packet;
+        }
+    }
+
+    /// Nothing comes for a while.
+    async fn silent(&mut self) {
+        loop {
+            let next =
+                tokio::time::timeout(Duration::from_millis(150), read_packet(&mut self.stream))
+                    .await;
+            match next {
+                Err(_) => return,
+                Ok(Ok(packet))
+                    if packet[0] == GLOBAL_REQUEST
+                        && name_of(&packet[1..]) == b"hostkeys-00@openssh.com" =>
+                {
+                    self.host_keys += 1;
+                }
+                next => panic!("unexpected packet {next:?}"),
+            }
+        }
+    }
+
+    /// The connection ends without a message (sshd's `fatal`).
+    async fn ended(&mut self) {
+        let next = tokio::time::timeout(Duration::from_secs(3), read_packet(&mut self.stream))
+            .await
+            .expect("connection still open");
+        assert!(next.is_err(), "unexpected packet {next:?}");
+    }
+
+    /// The connection ends with sshd's protocol error `text`.
+    async fn disconnected(&mut self, text: &str) {
+        let packet = self.recv().await;
+        assert_eq!(packet[0], DISCONNECT, "{packet:?}");
+        assert_eq!(BigEndian::read_u32(&packet[1..5]), 2);
+        assert_eq!(name_of(&packet[5..]), text.as_bytes());
+        assert!(self.events().contains(&format!("error {text}")));
+    }
+
+    async fn open(&mut self, sender: u32) -> u32 {
+        self.open_with(sender, 1 << 21, 32768).await
+    }
+
+    async fn open_with(&mut self, sender: u32, window: u32, max_packet: u32) -> u32 {
+        let mut open = vec![OPEN];
+        encode_string(&mut open, b"session");
+        push_u32(&mut open, sender);
+        push_u32(&mut open, window);
+        push_u32(&mut open, max_packet);
+        self.send(&open).await;
+        let confirmation = self.recv().await;
+        assert_eq!(confirmation[0], OPEN_CONFIRMATION, "{confirmation:?}");
+        assert_eq!(BigEndian::read_u32(&confirmation[1..5]), sender);
+        // A session opens without a window and with sshd's packet size.
+        assert_eq!(BigEndian::read_u32(&confirmation[9..13]), 0);
+        assert_eq!(BigEndian::read_u32(&confirmation[13..17]), 32768);
+        BigEndian::read_u32(&confirmation[5..9])
+    }
+
+    async fn exec(&mut self, channel: u32) {
+        let mut exec = request(channel, b"exec", true);
+        encode_string(&mut exec, b"true");
+        self.send(&exec).await;
+        let adjust = self.recv().await;
+        assert_eq!(adjust, message(WINDOW_ADJUST, &[channel, GRANT]));
+        assert_eq!(self.recv().await, message(SUCCESS, &[channel]));
+    }
+
+    fn handle(&self) -> Handle {
+        self.shared.lock().unwrap().handle.clone().unwrap()
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.shared.lock().unwrap().events.clone()
+    }
+
+    /// Wait until the handler saw `event`.
+    async fn saw(&self, event: &str) {
+        for _ in 0..300 {
+            if self.events().iter().any(|seen| seen == event) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{event:?} not in {:?}", self.events());
+    }
+}
+
+/// The string at the start of `body`.
+fn name_of(body: &[u8]) -> &[u8] {
+    let len = BigEndian::read_u32(&body[..4]) as usize;
+    &body[4..4 + len]
+}
+
+fn message(kind: u8, numbers: &[u32]) -> Vec<u8> {
+    let mut message = vec![kind];
+    for number in numbers {
+        push_u32(&mut message, *number);
+    }
+    message
+}
+
+fn request(channel: u32, name: &[u8], want_reply: bool) -> Vec<u8> {
+    let mut request = message(REQUEST, &[channel]);
+    encode_string(&mut request, name);
+    request.push(u8::from(want_reply));
+    request
+}
+
+fn data(channel: u32, len: usize) -> Vec<u8> {
+    let mut data = message(DATA, &[channel]);
+    encode_string(&mut data, &vec![b'x'; len]);
+    data
+}
+
+#[tokio::test]
+async fn channels_are_numbered_from_zero_and_reused_after_both_closes() {
+    let mut raw = Raw::connect(Options::default()).await;
+    assert_eq!(raw.open(10).await, 0);
+    assert_eq!(raw.open(11).await, 1);
+
+    // The client's close is the handler's to answer: the number stays taken.
+    raw.send(&message(CLOSE, &[0])).await;
+    raw.saw("close 0").await;
+    raw.silent().await;
+    assert_eq!(raw.open(12).await, 2);
+
+    raw.handle().close(ChannelId(0)).await.unwrap();
+    assert_eq!(raw.recv().await, message(CLOSE, &[10]));
+    assert_eq!(raw.open(13).await, 0);
+
+    // The server closes first: the number is free once the client answered.
+    raw.handle().close(ChannelId(1)).await.unwrap();
+    assert_eq!(raw.recv().await, message(CLOSE, &[11]));
+    assert_eq!(raw.open(14).await, 3);
+    raw.send(&message(CLOSE, &[1])).await;
+    assert_eq!(raw.open(15).await, 1);
+}
+
+#[tokio::test]
+async fn a_request_before_the_open_is_answered_is_ignored() {
+    let mut raw = Raw::connect(Options {
+        defer_open: true,
+        ..Options::default()
+    })
+    .await;
+    let mut open = vec![OPEN];
+    encode_string(&mut open, b"session");
+    push_u32(&mut open, 7);
+    push_u32(&mut open, 1 << 21);
+    push_u32(&mut open, 32768);
+    raw.send(&open).await;
+    raw.send(&request(0, b"exec", true)).await;
+    raw.saw(&format!("ignored 0 {REQUEST} 14")).await;
+    let confirmation = raw.recv().await;
+    assert_eq!(confirmation[0], OPEN_CONFIRMATION);
+    assert_eq!(BigEndian::read_u32(&confirmation[5..9]), 0);
+}
+
+#[tokio::test]
+async fn a_second_close_from_the_client_is_ignored() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    raw.send(&message(CLOSE, &[channel])).await;
+    raw.send(&message(CLOSE, &[channel])).await;
+    raw.send(&data(channel, 1)).await;
+    raw.send(&message(EOF, &[channel])).await;
+    raw.saw(&format!("ignored 0 {EOF} 5")).await;
+    raw.silent().await;
+    assert_eq!(
+        raw.events().iter().filter(|seen| *seen == "close 0").count(),
+        1
+    );
+
+    raw.handle().exit_status_request(ChannelId(0), 0).await.unwrap();
+    raw.handle().eof(ChannelId(0)).await.unwrap();
+    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    raw.handle().close(ChannelId(0)).await.unwrap();
+    // No end of file and no eow@openssh.com after the client's close.
+    let status = raw.recv().await;
+    assert_eq!(&status[..5], &message(REQUEST, &[0])[..]);
+    assert_eq!(name_of(&status[5..]), b"exit-status");
+    assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+
+    raw.send(&data(channel, 1)).await;
+    raw.disconnected("data packet referred to nonexistent channel 0")
+        .await;
+}
+
+#[tokio::test]
+async fn what_comes_after_the_servers_close_is_ignored_until_the_clients() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    raw.handle().close(ChannelId(0)).await.unwrap();
+    assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+
+    raw.send(&request(channel, b"foo", true)).await;
+    raw.send(&data(channel, 1)).await;
+    raw.send(&message(EOF, &[channel])).await;
+    raw.send(&message(WINDOW_ADJUST, &[channel, 1])).await;
+    raw.silent().await;
+    raw.send(&message(CLOSE, &[channel])).await;
+    raw.send(&request(channel, b"foo", true)).await;
+    raw.disconnected("server_input_channel_req: unknown channel 0")
+        .await;
+}
+
+#[tokio::test]
+async fn messages_for_channels_that_do_not_exist_end_the_connection_as_sshd() {
+    let mut extended = message(EXTENDED_DATA, &[5, 1]);
+    encode_string(&mut extended, b"x");
+    let mut failure = message(OPEN_FAILURE, &[5, 1]);
+    encode_string(&mut failure, b"");
+    encode_string(&mut failure, b"");
+    let mut wide_data = message(DATA, &[0x8000_0000]);
+    encode_string(&mut wide_data, b"x");
+    let mut eof_with_tail = message(EOF, &[0]);
+    eof_with_tail.push(b'x');
+    let mut close_with_tail = message(CLOSE, &[0]);
+    close_with_tail.push(b'x');
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (data(5, 1), "data packet referred to nonexistent channel 5"),
+        (
+            extended,
+            "extended data packet referred to nonexistent channel 5",
+        ),
+        (
+            message(EOF, &[5]),
+            "ieof packet referred to nonexistent channel 5",
+        ),
+        (
+            message(CLOSE, &[5]),
+            "oclose packet referred to nonexistent channel 5",
+        ),
+        (
+            message(OPEN_CONFIRMATION, &[5, 1, 0, 32768]),
+            "open confirmation packet referred to nonexistent channel 5",
+        ),
+        (
+            failure,
+            "open failure packet referred to nonexistent channel 5",
+        ),
+        (
+            request(0x8000_0001, b"foo", true),
+            "server_input_channel_req: unknown channel -2147483647",
+        ),
+        (wide_data, "Invalid data channel id"),
+        (
+            message(WINDOW_ADJUST, &[0x8000_0000, 1]),
+            "Invalid window adjust channel id",
+        ),
+        (vec![DATA, 0, 0], "Invalid data message"),
+        (eof_with_tail, "Invalid ieof message"),
+        (close_with_tail, "Invalid oclose message"),
+        (
+            message(OPEN_CONFIRMATION, &[0, 1, 0, 32768]),
+            "Received open confirmation for non-opening channel 0.",
+        ),
+    ];
+    for (packet, text) in cases {
+        let mut raw = Raw::connect(Options::default()).await;
+        raw.open(0).await;
+        raw.send(&packet).await;
+        raw.disconnected(text).await;
+    }
+}
+
+#[tokio::test]
+async fn a_window_adjustment_for_no_channel_is_ignored() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.send(&message(WINDOW_ADJUST, &[5, 1])).await;
+    raw.saw(&format!("ignored 5 {WINDOW_ADJUST} 9")).await;
+    raw.silent().await;
+    assert_eq!(raw.open(0).await, 0);
+}
+
+#[tokio::test]
+async fn a_window_adjustment_past_the_limit_ends_the_connection_without_a_message() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.send(&message(WINDOW_ADJUST, &[channel, u32::MAX])).await;
+    raw.ended().await;
+}
+
+#[tokio::test]
+async fn channel_data_is_taken_as_sshd_takes_it() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    // The program has not started: no window, the data is dropped.
+    raw.send(&data(channel, 5)).await;
+    raw.saw(&format!("ignored 0 {DATA} 14")).await;
+
+    raw.exec(channel).await;
+    raw.send(&data(channel, GRANT as usize)).await;
+    raw.saw("data 0 100").await;
+    // Up to a tenth of the window granted at once may come past the window.
+    raw.send(&data(channel, (WINDOW_MAX / 10) as usize)).await;
+    raw.saw("data 0 100").await;
+    // Extended data is dropped.
+    let mut extended = message(EXTENDED_DATA, &[channel, 1]);
+    encode_string(&mut extended, b"x");
+    raw.send(&extended).await;
+    raw.saw(&format!("ignored 0 {EXTENDED_DATA} 14")).await;
+    raw.silent().await;
+    raw.send(&data(channel, 1)).await;
+    raw.disconnected("channel 0: peer ignored channel window")
+        .await;
+    assert_eq!(
+        raw.events().iter().filter(|seen| *seen == "data 0 100").count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_packet_above_the_maximum_is_dropped() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    raw.handle().grant_window(ChannelId(0), 32768 * 2).unwrap();
+    assert_eq!(raw.recv().await, message(WINDOW_ADJUST, &[0, 32768 * 2]));
+    raw.send(&data(channel, 32769)).await;
+    raw.saw(&format!("ignored 0 {DATA} 32778")).await;
+    raw.send(&data(channel, 32768)).await;
+    raw.saw("data 0 32768").await;
+}
+
+#[tokio::test]
+async fn after_the_clients_end_of_file_data_is_counted_and_extended_data_refused() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    raw.send(&message(EOF, &[channel])).await;
+    raw.saw("eof 0").await;
+    raw.send(&data(channel, GRANT as usize)).await;
+    raw.saw(&format!("ignored 0 {DATA} 109")).await;
+    let mut extended = message(EXTENDED_DATA, &[channel, 1]);
+    encode_string(&mut extended, b"x");
+    raw.send(&extended).await;
+    raw.disconnected("Received extended_data after EOF on channel 0.")
+        .await;
+}
+
+#[tokio::test]
+async fn a_client_may_take_no_packets() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 1 << 21, 0).await;
+    raw.exec(0).await;
+    raw.handle()
+        .data(ChannelId(0), bytes::Bytes::from_static(b"held"))
+        .await
+        .unwrap();
+    raw.silent().await;
+    raw.send(&message(WINDOW_ADJUST, &[0, 10])).await;
+    raw.silent().await;
+    // The connection goes on.
+    assert_eq!(raw.open(1).await, 1);
+}
+
+#[tokio::test]
+async fn end_of_write_goes_to_recent_openssh_clients_only() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open(0).await;
+    raw.exec(0).await;
+    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    assert_eq!(raw.recv().await, request(0, b"eow@openssh.com", false));
+
+    for client_id in [
+        b"SSH-2.0-libssh_0.10.6".as_slice(),
+        b"SSH-2.0-OpenSSH_4.3",
+        b"SSH-2.0-Go",
+    ] {
+        let mut raw = Raw::connect(Options {
+            client_id,
+            ..Options::default()
+        })
+        .await;
+        raw.open(0).await;
+        raw.exec(0).await;
+        raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+        raw.handle().close(ChannelId(0)).await.unwrap();
+        assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+    }
+
+    // Not after the client's end of file.
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open(0).await;
+    raw.exec(0).await;
+    raw.send(&message(EOF, &[0])).await;
+    raw.saw("eof 0").await;
+    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    raw.handle().close(ChannelId(0)).await.unwrap();
+    assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+}
+
+#[tokio::test]
+async fn host_keys_are_announced_right_after_the_authentication() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let announcement = tokio::time::timeout(Duration::from_secs(3), read_packet(&mut raw.stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(announcement[0], GLOBAL_REQUEST);
+    assert_eq!(name_of(&announcement[1..]), b"hostkeys-00@openssh.com");
+
+    for client_id in [
+        b"SSH-2.0-TTSSH/2.72 Win32".as_slice(),
+        b"SSH-2.0-Cisco-1.25",
+    ] {
+        let mut raw = Raw::connect(Options {
+            client_id,
+            ..Options::default()
+        })
+        .await;
+        raw.silent().await;
+        assert_eq!(raw.open(0).await, 0);
+        assert_eq!(raw.host_keys, 0);
+    }
+}
+
+#[tokio::test]
+async fn proving_host_keys_is_the_handlers_to_allow() {
+    let mut raw = Raw::connect(Options {
+        prove: false,
+        ..Options::default()
+    })
+    .await;
+    let mut prove = vec![GLOBAL_REQUEST];
+    encode_string(&mut prove, b"hostkeys-prove-00@openssh.com");
+    prove.push(1);
+    raw.send(&prove).await;
+    assert_eq!(raw.recv().await, vec![REQUEST_FAILURE]);
+    raw.saw("prove 0").await;
+}
+
+#[tokio::test]
+async fn names_are_read_as_openssh_reads_them() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open(0).await;
+    raw.send(&request(0, b"\xff\xfe", true)).await;
+    assert_eq!(raw.recv().await, message(FAILURE, &[0]));
+    raw.saw("request Some(ChannelId(0)) [255, 254] []").await;
+    raw.send(&request(0, b"foo\0", true)).await;
+    assert_eq!(raw.recv().await, message(FAILURE, &[0]));
+    raw.saw("request Some(ChannelId(0)) [102, 111, 111] []").await;
+
+    let mut global = vec![GLOBAL_REQUEST];
+    encode_string(&mut global, b"\xff");
+    global.push(1);
+    raw.send(&global).await;
+    assert_eq!(raw.recv().await, vec![REQUEST_FAILURE]);
+    raw.saw("request None [255] []").await;
+
+    let mut open = vec![OPEN];
+    encode_string(&mut open, b"\xff");
+    push_u32(&mut open, 3);
+    push_u32(&mut open, 0);
+    push_u32(&mut open, 0);
+    raw.send(&open).await;
+    let refusal = raw.recv().await;
+    assert_eq!(&refusal[..9], &message(OPEN_FAILURE, &[3, 2])[..]);
+    assert_eq!(name_of(&refusal[9..]), b"open failed");
+    raw.saw("refused [255]").await;
+
+    let mut env = request(0, b"env", true);
+    encode_string(&mut env, b"LANG");
+    encode_string(&mut env, b"\xff");
+    raw.send(&env).await;
+    assert_eq!(raw.recv().await, message(FAILURE, &[0]));
+    raw.saw("request Some(ChannelId(0)) [101, 110, 118] [0, 0, 0, 4, 76, 65, 78, 71, 0, 0, 0, 1, 255]")
+        .await;
+
+    raw.send(&request(0, b"fo\0o", true)).await;
+    raw.ended().await;
+}
+
+#[test]
+fn terminal_modes_are_read_as_openssh_reads_them() {
+    use super::encrypted::decode_terminal_modes;
+    use crate::Pty;
+
+    let echo_on_off = [53, 0, 0, 0, 1, 53, 0, 0, 0, 0, 0];
+    assert_eq!(
+        decode_terminal_modes(&echo_on_off).unwrap(),
+        vec![(Pty::ECHO, 0)]
+    );
+    // Bytes behind the end, or behind an opcode from 160, set no mode.
+    assert!(decode_terminal_modes(&[53, 0, 0, 0, 1, 0, b'x']).unwrap().is_empty());
+    assert!(decode_terminal_modes(&[53, 0, 0, 0, 1, 200, 0]).unwrap().is_empty());
+    assert_eq!(
+        decode_terminal_modes(&[53, 0, 0, 0, 1, 200]).unwrap(),
+        vec![(Pty::ECHO, 1)]
+    );
+    // An unknown mode below 160 is skipped with its value.
+    assert_eq!(
+        decode_terminal_modes(&[150, 0, 0, 0, 9, 53, 0, 0, 0, 1]).unwrap(),
+        vec![(Pty::ECHO, 1)]
+    );
+    assert!(decode_terminal_modes(&[]).unwrap().is_empty());
+    assert!(decode_terminal_modes(&[3, 0, 0]).is_err());
+    // Any number of modes, each held once.
+    let many: Vec<u8> = (0..300u32)
+        .flat_map(|i| {
+            let mut mode = vec![1 + (i % 100) as u8];
+            mode.extend_from_slice(&i.to_be_bytes());
+            mode
+        })
+        .collect();
+    let modes = decode_terminal_modes(&many).unwrap();
+    assert!(modes.len() <= 100);
+    let mut seen = modes.iter().map(|(mode, _)| *mode as u8).collect::<Vec<_>>();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), modes.len());
+}
