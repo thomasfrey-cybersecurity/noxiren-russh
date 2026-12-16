@@ -4238,9 +4238,10 @@ impl Session {
         }
         self.dispatch_channel_open(handler, r, &msg, channel, reply)
             .await?;
-        if openssh {
+        if openssh && !self.common.disconnected {
             // An answer the handler gave at once comes before the client's
-            // next message, which may be for this channel already.
+            // next message, which may be for this channel already. A handler
+            // that ended the connection instead answers nothing more.
             while let Ok(reply) = self.priority_receiver.try_recv() {
                 self.dispatch_msg(reply)?;
             }
