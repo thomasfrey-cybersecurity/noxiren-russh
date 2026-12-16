@@ -17,18 +17,18 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use log::debug;
 use rand_core::Rng;
-use ssh_encoding::{Decode, Decoder, Encode};
+use ssh_encoding::Encode;
 #[cfg(feature = "key-ecdsa")]
 use ssh_key::EcdsaCurve;
 use ssh_key::{Algorithm, Certificate, PrivateKey};
 
 use crate::cipher::CIPHERS;
 use crate::helpers::{AlgorithmExt, NameList};
+use crate::parsing::PeerNames;
 use crate::kex::{
     EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER, KexCause,
 };
 use crate::keys::key::safe_rng;
-use crate::parsing::ensure_end;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::Config;
 use crate::sshbuffer::PacketWriter;
@@ -307,9 +307,13 @@ impl Default for Preferred {
 pub(crate) trait Select {
     fn is_server() -> bool;
 
-    fn select<A: AsRef<str> + Clone, B: AsRef<str> + Clone>(
-        a: &[A],
-        b: &[B],
+    /// The first of the client's names that the server has, with whether
+    /// it is the first of both; the peer's list is read as OpenSSH reads it,
+    /// and `keep` leaves out its names that take no part.
+    fn select<A: AsRef<str> + Clone>(
+        ours: &[A],
+        theirs: PeerNames<'_>,
+        keep: impl Fn(&[u8]) -> bool,
         kind: AlgorithmKind,
     ) -> Result<(bool, A), Error>;
 
@@ -322,11 +326,12 @@ pub(crate) trait Select {
         available_certificates: Option<&[Certificate]>,
         cause: &KexCause,
     ) -> Result<Names, Error> {
-        let mut r = Decoder::new(buffer.get(17..).ok_or(Error::Inconsistent)?)?;
+        // The lists as OpenSSH reads them (`PeerNames`).
+        let mut input = buffer.get(17..).ok_or(Error::Inconsistent)?;
 
         // Key exchange
 
-        let kex_list = NameList::decode(&mut r)?;
+        let kex_list = PeerNames::read(&mut input)?;
         // Filter out extension kex names from both lists before selecting
         let _local_kexes_no_ext = pref
             .kex
@@ -334,22 +339,20 @@ pub(crate) trait Select {
             .filter(|k| !KEX_EXTENSION_NAMES.contains(k))
             .cloned()
             .collect::<Vec<_>>();
-        let _remote_kexes_no_ext = kex_list
-            .iter()
-            .filter(|k| {
-                // Keep unknown algorithm names: they can't be selected, but they must
-                // still count towards the client's *first* choice so that an optimistic
-                // `first_kex_packet_follows` guess for an algorithm we don't implement is
-                // correctly judged as wrong (kex_both_first == false). See issue #733.
-                kex::Name::try_from(k.as_str())
-                    .ok()
-                    .map(|k| !KEX_EXTENSION_NAMES.contains(&k))
-                    .unwrap_or(true)
-            })
-            .collect::<Vec<_>>();
+        // Unknown names are kept: they can't be selected, but they must
+        // still count towards the client's *first* choice so that an
+        // optimistic `first_kex_packet_follows` guess for an algorithm we
+        // don't implement is correctly judged as wrong (kex_both_first ==
+        // false). See issue #733.
+        let not_extension = |name: &[u8]| {
+            !KEX_EXTENSION_NAMES
+                .iter()
+                .any(|extension| extension.as_ref().as_bytes() == name)
+        };
         let (kex_both_first, kex_algorithm) = Self::select(
             &_local_kexes_no_ext,
-            &_remote_kexes_no_ext,
+            kex_list,
+            not_extension,
             AlgorithmKind::Kex,
         )?;
 
@@ -360,16 +363,11 @@ pub(crate) trait Select {
         } else {
             &EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT
         });
-        let strict_kex_provided = Self::select(
-            &[if Self::is_server() {
-                EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT
-            } else {
-                EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER
-            }],
-            &kex_list,
-            AlgorithmKind::Kex,
-        )
-        .is_ok();
+        let strict_kex_provided = kex_list.contains(if Self::is_server() {
+            EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT.as_ref()
+        } else {
+            EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER.as_ref()
+        });
 
         if strict_kex_requested && strict_kex_provided {
             debug!("strict kex enabled")
@@ -377,7 +375,7 @@ pub(crate) trait Select {
 
         // Host key
 
-        let key_list = NameList::decode(&mut r)?;
+        let key_list = PeerNames::read(&mut input)?;
         let possible_host_key_algos = match available_host_keys {
             Some(available_host_keys) => pref.possible_host_key_algos_for_keys(available_host_keys),
             None => pref.key.iter().map(ToOwned::to_owned).collect::<Vec<_>>(),
@@ -409,7 +407,7 @@ pub(crate) trait Select {
             .is_empty()
         {
             let (both_first, algorithm) =
-                Self::select(&possible_host_key_algos[..], &key_list, AlgorithmKind::Key)?;
+                Self::select(&possible_host_key_algos[..], key_list, |_| true, AlgorithmKind::Key)?;
             (both_first, algorithm, false)
         } else {
             let advertised = certificate_names
@@ -417,7 +415,8 @@ pub(crate) trait Select {
                 .cloned()
                 .chain(possible_host_key_algos.iter().map(ToString::to_string))
                 .collect::<Vec<_>>();
-            let (both_first, name) = Self::select(&advertised[..], &key_list, AlgorithmKind::Key)?;
+            let (both_first, name) =
+                Self::select(&advertised[..], key_list, |_| true, AlgorithmKind::Key)?;
             let is_certificate = certificate_names.contains(&name);
             let algorithm = if is_certificate {
                 Algorithm::new_certificate_ext(&name).map_err(|_| Error::KexInit)?
@@ -433,11 +432,11 @@ pub(crate) trait Select {
 
         // Cipher
 
-        let select_cipher = |list: &[String]| {
-            Self::select(&pref.cipher, list, AlgorithmKind::Cipher).map(|(_, c)| c)
+        let select_cipher = |list: PeerNames<'_>| {
+            Self::select(&pref.cipher, list, |_| true, AlgorithmKind::Cipher).map(|(_, c)| c)
         };
-        let client_cipher = select_cipher(&NameList::decode(&mut r)?)?;
-        let server_cipher = select_cipher(&NameList::decode(&mut r)?)?;
+        let client_cipher = select_cipher(PeerNames::read(&mut input)?)?;
+        let server_cipher = select_cipher(PeerNames::read(&mut input)?)?;
 
         // MAC
 
@@ -445,13 +444,13 @@ pub(crate) trait Select {
         // integrity MAC — regardless of whether `none` was a common choice or
         // only the no-common-MAC fallback. Pairing e.g. aes*-ctr/cbc with
         // mac=none yields a tag_len() of 0 and a panic on the read path.
-        let select_mac = |list: &[String], cipher| {
+        let select_mac = |list: PeerNames<'_>, cipher| {
             let need_mac = CIPHERS.get(&cipher).map(|x| x.needs_mac()).unwrap_or(false);
-            match Self::select(&pref.mac, list, AlgorithmKind::Mac) {
+            match Self::select(&pref.mac, list, |_| true, AlgorithmKind::Mac) {
                 Ok((_, m)) if need_mac && m == mac::NONE => Err(Error::NoCommonAlgo {
                     kind: AlgorithmKind::Mac,
                     ours: pref.mac.iter().map(|x| x.as_ref().to_owned()).collect(),
-                    theirs: list.to_vec(),
+                    theirs: list.shown(),
                 }),
                 Ok((_, m)) => Ok(m),
                 Err(_) if !need_mac => Ok(mac::NONE),
@@ -459,8 +458,8 @@ pub(crate) trait Select {
             }
         };
 
-        let client_mac = select_mac(&NameList::decode(&mut r)?, client_cipher)?;
-        let server_mac = select_mac(&NameList::decode(&mut r)?, server_cipher)?;
+        let client_mac = select_mac(PeerNames::read(&mut input)?, client_cipher)?;
+        let server_mac = select_mac(PeerNames::read(&mut input)?, server_cipher)?;
 
         // Compression
 
@@ -468,7 +467,8 @@ pub(crate) trait Select {
         let client_compression = compression::Compression::new(
             &Self::select(
                 &pref.compression,
-                &NameList::decode(&mut r)?,
+                PeerNames::read(&mut input)?,
+                |_| true,
                 AlgorithmKind::Compression,
             )?
             .1,
@@ -478,17 +478,21 @@ pub(crate) trait Select {
         let server_compression = compression::Compression::new(
             &Self::select(
                 &pref.compression,
-                &NameList::decode(&mut r)?,
+                PeerNames::read(&mut input)?,
+                |_| true,
                 AlgorithmKind::Compression,
             )?
             .1,
         );
-        String::decode(&mut r)?; // languages client-to-server
-        String::decode(&mut r)?; // languages server-to-client
+        PeerNames::read(&mut input)?; // languages client-to-server
+        PeerNames::read(&mut input)?; // languages server-to-client
 
-        let follows = u8::decode(&mut r)? != 0;
-        u32::decode(&mut r)?;
-        ensure_end(&r)?;
+        let (&follows, rest) = input.split_first().ok_or(Error::Inconsistent)?;
+        let (_reserved, rest) = rest.split_first_chunk::<4>().ok_or(Error::Inconsistent)?;
+        if !rest.is_empty() {
+            return Err(Error::Inconsistent);
+        }
+        let follows = follows != 0;
         Ok(Names {
             kex: kex_algorithm,
             key: key_algorithm,
@@ -515,15 +519,16 @@ impl Select for Server {
         true
     }
 
-    fn select<A: AsRef<str> + Clone, B: AsRef<str> + Clone>(
+    fn select<A: AsRef<str> + Clone>(
         server_list: &[A],
-        client_list: &[B],
+        client_list: PeerNames<'_>,
+        keep: impl Fn(&[u8]) -> bool,
         kind: AlgorithmKind,
     ) -> Result<(bool, A), Error> {
         let mut both_first_choice = true;
-        for c in client_list {
+        for c in client_list.names().filter(|name| keep(name)) {
             for s in server_list {
-                if c.as_ref() == s.as_ref() {
+                if c == s.as_ref().as_bytes() {
                     return Ok((both_first_choice, s.clone()));
                 }
                 both_first_choice = false
@@ -532,9 +537,10 @@ impl Select for Server {
         Err(Error::NoCommonAlgo {
             kind,
             ours: server_list.iter().map(|x| x.as_ref().to_owned()).collect(),
-            theirs: client_list.iter().map(|x| x.as_ref().to_owned()).collect(),
+            theirs: client_list.shown(),
         })
     }
+
 }
 
 impl Select for Client {
@@ -542,15 +548,16 @@ impl Select for Client {
         false
     }
 
-    fn select<A: AsRef<str> + Clone, B: AsRef<str> + Clone>(
+    fn select<A: AsRef<str> + Clone>(
         client_list: &[A],
-        server_list: &[B],
+        server_list: PeerNames<'_>,
+        keep: impl Fn(&[u8]) -> bool,
         kind: AlgorithmKind,
     ) -> Result<(bool, A), Error> {
         let mut both_first_choice = true;
         for c in client_list {
-            for s in server_list {
-                if s.as_ref() == c.as_ref() {
+            for s in server_list.names().filter(|name| keep(name)) {
+                if s == c.as_ref().as_bytes() {
                     return Ok((both_first_choice, c.clone()));
                 }
                 both_first_choice = false
@@ -559,9 +566,10 @@ impl Select for Client {
         Err(Error::NoCommonAlgo {
             kind,
             ours: client_list.iter().map(|x| x.as_ref().to_owned()).collect(),
-            theirs: server_list.iter().map(|x| x.as_ref().to_owned()).collect(),
+            theirs: server_list.shown(),
         })
     }
+
 }
 
 pub(crate) fn write_kex(

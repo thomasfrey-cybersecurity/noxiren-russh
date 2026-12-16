@@ -325,3 +325,56 @@ mod tests {
         assert_eq!(ok.maximum_packet_size, 32 * 1024);
     }
 }
+
+/// The most names of a peer's list an error shows, each cut to
+/// [`SHOWN_NAME_BYTES`].
+const SHOWN_NAMES: usize = 16;
+const SHOWN_NAME_BYTES: usize = 64;
+
+/// A name-list of the peer's `KEXINIT` as OpenSSH reads it (`kex_buf2prop`
+/// and `match_list`): its names up to the first empty one, compared as
+/// bytes, so a name that is not ASCII matches none of ours; a NUL in the
+/// list is an error, as `sshbuf_get_cstring` refuses it. It borrows the
+/// packet and allocates nothing for a name, however many the peer lists.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerNames<'a>(&'a [u8]);
+
+impl<'a> PeerNames<'a> {
+    /// Reads a list from the front of `input`.
+    pub(crate) fn read(input: &mut &'a [u8]) -> Result<Self, crate::Error> {
+        let (len, rest) = input
+            .split_first_chunk::<4>()
+            .ok_or(crate::Error::Inconsistent)?;
+        let len = usize::try_from(u32::from_be_bytes(*len))
+            .map_err(|_| crate::Error::Inconsistent)?;
+        if len > rest.len() {
+            return Err(crate::Error::Inconsistent);
+        }
+        let (list, rest) = rest.split_at(len);
+        if list.contains(&0) {
+            return Err(crate::Error::Inconsistent);
+        }
+        *input = rest;
+        Ok(Self(list))
+    }
+
+    /// Its names, up to the first empty one.
+    pub(crate) fn names(self) -> impl Iterator<Item = &'a [u8]> + Clone {
+        self.0
+            .split(|byte| *byte == b',')
+            .take_while(|name| !name.is_empty())
+    }
+
+    /// Whether it names `name`.
+    pub(crate) fn contains(self, name: &str) -> bool {
+        self.names().any(|listed| listed == name.as_bytes())
+    }
+
+    /// Its first names as text, for an error.
+    pub(crate) fn shown(self) -> Vec<String> {
+        self.names()
+            .take(SHOWN_NAMES)
+            .map(|name| String::from_utf8_lossy(name.get(..SHOWN_NAME_BYTES).unwrap_or(name)).into_owned())
+            .collect()
+    }
+}

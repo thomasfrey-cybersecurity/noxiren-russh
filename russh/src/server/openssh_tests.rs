@@ -676,6 +676,168 @@ async fn data_queued_back_to_back_goes_out_together() {
     assert_eq!(raw.recv().await, message(EOF, &[0]));
 }
 
+/// Joined data that meets a short window keeps its order with what
+/// follows, and nothing is lost: what the window does not take waits.
+#[tokio::test]
+async fn joined_data_in_a_short_window_keeps_its_order() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    raw.exec(0).await;
+    let handle = raw.handle();
+    let send = |data: &'static [u8]| handle.data(ChannelId(0), bytes::Bytes::from_static(data));
+    send(b"a").await.unwrap();
+    raw.silent().await;
+    send(b"bc").await.unwrap();
+    send(b"d").await.unwrap();
+    handle
+        .extended_data(ChannelId(0), 1, bytes::Bytes::from_static(b"e"))
+        .await
+        .unwrap();
+    send(b"f").await.unwrap();
+    handle.eof(ChannelId(0)).await.unwrap();
+    let shown = |kind: u8, numbers: &[u32], data: &[u8]| {
+        let mut shown = message(kind, numbers);
+        encode_string(&mut shown, data);
+        shown
+    };
+    raw.send(&message(WINDOW_ADJUST, &[0, 2])).await;
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"a"));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"b"));
+    raw.silent().await;
+    raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"cd"));
+    assert_eq!(raw.recv().await, shown(EXTENDED_DATA, &[0, 1], b"e"));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"f"));
+    assert_eq!(raw.recv().await, message(EOF, &[0]));
+}
+
+/// A KEXINIT whose lists are `lists`, followed by `tail`.
+fn kexinit_of(lists: [&[u8]; 10], follows: u8, tail: &[u8]) -> Vec<u8> {
+    let mut payload = vec![msg::KEXINIT];
+    payload.extend_from_slice(&[0; 16]);
+    for list in lists {
+        encode_string(&mut payload, list);
+    }
+    payload.push(follows);
+    push_u32(&mut payload, 0);
+    payload.extend_from_slice(tail);
+    payload
+}
+
+/// The next packet, or `None` once the connection ended.
+async fn read_or_end(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(5), read_packet(stream))
+        .await
+        .expect("an answer or the end")
+        .ok()
+}
+
+/// What the server answers to the client's KEXINIT `payload` with the
+/// algorithms of the tests, and then to a service request: `None` where it
+/// ends the connection without a packet.
+async fn answer_to_kexinit(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut config = Arc::try_unwrap(no_crypto_server_config()).unwrap();
+    config.openssh_connection = true;
+    let config = Arc::new(config);
+    let probe = Probe {
+        shared: Arc::default(),
+        defer_open: false,
+        prove: false,
+        disconnect_open: false,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        if let Ok(running) = run_stream(config, socket, probe).await {
+            let _ = running.await;
+        }
+    });
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(b"SSH-2.0-OpenSSH_10.0p2 Debian-7\r\n").await.unwrap();
+    read_ssh_id(&mut stream).await.unwrap();
+    let _kexinit = read_packet(&mut stream).await.unwrap();
+    stream.write_all(&ssh_packet(payload)).await.unwrap();
+    let newkeys = read_or_end(&mut stream).await?;
+    assert_eq!(newkeys, vec![msg::NEWKEYS]);
+    stream.write_all(&ssh_packet(&[msg::NEWKEYS])).await.unwrap();
+    let mut service = vec![msg::SERVICE_REQUEST];
+    encode_string(&mut service, b"ssh-userauth");
+    stream.write_all(&ssh_packet(&service)).await.unwrap();
+    let mut answers = Vec::new();
+    loop {
+        let answer = read_or_end(&mut stream).await.expect("an answer");
+        let accepted = answer[0] == msg::SERVICE_ACCEPT;
+        answers.push(answer);
+        if accepted {
+            return Some(answers);
+        }
+    }
+}
+
+/// The lists of a KEXINIT as OpenSSH 10.0p1 reads them (`match_list`,
+/// `kex_buf2prop`; recorded against `sshd` of the reference): a list ends
+/// at its first empty name, a name that is not ASCII or not UTF-8 matches
+/// none, a list may hold any number of names up to the packet, and a NUL in
+/// a list, trailing bytes or no name in common end the connection without
+/// a packet.
+#[tokio::test]
+async fn kexinit_lists_are_read_as_openssh_reads_them() {
+    let none: &[u8] = b"none";
+    let lists = |kex: &'static [u8]| [kex, b"ssh-ed25519", none, none, none, none, none, none, b"", b""];
+    let ext_info = |answers: &[Vec<u8>]| answers.iter().any(|answer| answer[0] == msg::EXT_INFO);
+
+    // `ext-info-c` after an empty name is no longer in the list.
+    let answers = answer_to_kexinit(&kexinit_of(lists(b"none,ext-info-c"), 0, b""))
+        .await
+        .expect("negotiated");
+    assert!(ext_info(&answers));
+    let answers = answer_to_kexinit(&kexinit_of(lists(b"none,,ext-info-c"), 0, b""))
+        .await
+        .expect("negotiated");
+    assert!(!ext_info(&answers));
+    assert!(answer_to_kexinit(&kexinit_of(lists(b",none"), 0, b"")).await.is_none());
+    // A trailing comma ends the list as an empty name does.
+    assert!(answer_to_kexinit(&kexinit_of(lists(b"none,"), 0, b"")).await.is_some());
+
+    // Names that are not ASCII, or not UTF-8, match none and end nothing.
+    for kex in [
+        b"\xc3\xa9x,none".as_slice(),
+        b"\xff\xfe,none",
+        b"a\x01b,none",
+        b"a b,none",
+    ] {
+        assert!(answer_to_kexinit(&kexinit_of(lists(kex), 0, b"")).await.is_some());
+    }
+    let mut languages = lists(b"none");
+    languages[8] = b"\xff";
+    assert!(answer_to_kexinit(&kexinit_of(languages, 0, b"")).await.is_some());
+
+    // Any number of names, up to the packet.
+    let many = (0..1100)
+        .map(|i| format!("x{i}"))
+        .chain(["none".to_owned()])
+        .collect::<Vec<_>>()
+        .join(",");
+    let many: &'static [u8] = Box::leak(many.into_bytes().into_boxed_slice());
+    assert!(answer_to_kexinit(&kexinit_of(lists(many), 0, b"")).await.is_some());
+    let mut keys = lists(b"none");
+    keys[1] = many;
+    // (`many` has no host key algorithm in common.)
+    assert!(answer_to_kexinit(&kexinit_of(keys, 0, b"")).await.is_none());
+    let long = [vec![b'x'; 20_000], b",none".to_vec()].concat();
+    let long: &'static [u8] = Box::leak(long.into_boxed_slice());
+    assert!(answer_to_kexinit(&kexinit_of(lists(long), 0, b"")).await.is_some());
+
+    // What `sshd` refuses ends the connection without a packet.
+    assert!(answer_to_kexinit(&kexinit_of(lists(b"a\0b,none"), 0, b"")).await.is_none());
+    let mut languages = lists(b"none");
+    languages[9] = b"a\0";
+    assert!(answer_to_kexinit(&kexinit_of(languages, 0, b"")).await.is_none());
+    assert!(answer_to_kexinit(&kexinit_of(lists(b"none"), 0, b"\0")).await.is_none());
+    assert!(answer_to_kexinit(&kexinit_of(lists(b"x"), 0, b"")).await.is_none());
+}
+
 #[tokio::test]
 async fn end_of_write_goes_to_recent_openssh_clients_only() {
     let mut raw = Raw::connect(Options::default()).await;
