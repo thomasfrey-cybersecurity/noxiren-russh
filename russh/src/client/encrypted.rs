@@ -1259,6 +1259,7 @@ mod tests {
             rekey_wanted: false,
             received_extensions: Vec::new(),
             extension_info_awaiters: HashMap::new(),
+            output_limit: usize::MAX,
         }
     }
 
