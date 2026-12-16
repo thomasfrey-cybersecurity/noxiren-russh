@@ -1776,18 +1776,10 @@ impl Session {
             // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
             let mut key_extension_client = false;
             if let Some(e) = &enc.exchange {
-                let Some(Ok(mut r)) = e.client_kex_init.get(17..).map(ssh_encoding::Decoder::new)
-                else {
-                    return Ok(());
-                };
-                if let Ok(kex_list) = NameList::decode(&mut r) {
-                    use super::negotiation::Select;
-                    key_extension_client = super::negotiation::Server::select(
-                        &[EXTENSION_SUPPORT_AS_CLIENT],
-                        &kex_list,
-                        AlgorithmKind::Kex,
-                    )
-                    .is_ok();
+                // As OpenSSH reads it, up to the first empty name.
+                let mut input = e.client_kex_init.get(17..).unwrap_or_default();
+                if let Ok(kex_list) = crate::parsing::PeerNames::read(&mut input) {
+                    key_extension_client = kex_list.contains(EXTENSION_SUPPORT_AS_CLIENT.as_ref());
                 }
             }
 
