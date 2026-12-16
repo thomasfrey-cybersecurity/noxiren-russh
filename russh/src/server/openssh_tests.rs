@@ -914,6 +914,19 @@ async fn proving_host_keys_is_the_handlers_to_allow() {
     raw.saw("prove 0").await;
 }
 
+/// A proof nobody asked to see is not computed, and nothing is answered:
+/// the next answer is that of the request after it.
+#[tokio::test]
+async fn no_proof_is_made_without_a_reply() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let mut prove = vec![GLOBAL_REQUEST];
+    encode_string(&mut prove, b"hostkeys-prove-00@openssh.com");
+    prove.push(0);
+    raw.send(&prove).await;
+    raw.saw("prove 0").await;
+    assert_eq!(raw.open(0).await, 0);
+}
+
 #[tokio::test]
 async fn names_are_read_as_openssh_reads_them() {
     let mut raw = Raw::connect(Options::default()).await;

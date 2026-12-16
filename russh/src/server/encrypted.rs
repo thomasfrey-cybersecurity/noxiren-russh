@@ -2550,6 +2550,26 @@ mod tests {
         packet
     }
 
+    /// A handler that keeps every default.
+    struct Defaults;
+
+    impl Handler for Defaults {
+        type Error = Error;
+    }
+
+    /// By default a request for more host key proofs than the server has
+    /// keys is refused, and one for at most as many is allowed.
+    #[tokio::test]
+    async fn the_default_refuses_more_proofs_than_host_keys() {
+        let mut session = test_auth_session();
+        Arc::get_mut(&mut session.common.config).unwrap().keys =
+            vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+        let mut handler = Defaults;
+        assert!(handler.host_keys_prove(0, &mut session).await.unwrap());
+        assert!(handler.host_keys_prove(1, &mut session).await.unwrap());
+        assert!(!handler.host_keys_prove(2, &mut session).await.unwrap());
+    }
+
     fn test_auth_session() -> Session {
         let mut config = Config::default();
         config.preferred = Preferred {
@@ -4011,6 +4031,11 @@ impl Session {
                                 return Ok(());
                             }
                         };
+                        // Without a reply nobody sees a proof: none is
+                        // computed.
+                        if !self.common.wants_reply {
+                            return Ok(());
+                        }
                         if let Some(ref mut enc) = self.common.encrypted {
                             match hostkeys_proof(
                                 &requested,

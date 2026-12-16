@@ -1110,14 +1110,17 @@ pub trait Handler: Sized {
     /// Called when the client asks the server to prove the possession of
     /// `count` host keys (`hostkeys-prove-00@openssh.com`), all of them the
     /// server's, with one signature each. The client may name a key any
-    /// number of times: return false to refuse the work.
+    /// number of times: return false to refuse the work. By default a
+    /// request for more proofs than the server has keys is refused, so that
+    /// one request cannot ask for a signature per key named again.
     #[allow(unused_variables)]
     fn host_keys_prove(
         &mut self,
         count: usize,
         session: &mut Session,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        async { Ok(true) }
+        let allowed = count <= session.common.config.keys.len();
+        async move { Ok(allowed) }
     }
 
     /// Called for a message [`Config::openssh_connection`] lets pass without
