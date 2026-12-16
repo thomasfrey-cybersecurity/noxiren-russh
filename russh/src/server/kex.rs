@@ -127,8 +127,7 @@ impl ServerKex {
         mut self,
         input: Option<&mut IncomingSshPacket>,
         output: &mut PacketWriter,
-        // Only the DH-GEX branch consults the handler.
-        #[cfg_attr(not(feature = "kex-dh"), allow(unused_variables))] handler: &mut H,
+        handler: &mut H,
     ) -> Result<KexProgress<Self>, H::Error> {
         match self.state {
             ServerKexState::Created => {
@@ -142,6 +141,10 @@ impl ServerKex {
                     );
                     return Err(Error::KexInit)?;
                 }
+
+                // Before the negotiation, which may fail: the handler sees
+                // every KEXINIT, also one without an algorithm in common.
+                handler.kex_init_received(&input.buffer).await?;
 
                 let names = {
                     self.exchange.client_kex_init = input.buffer.clone().into();
