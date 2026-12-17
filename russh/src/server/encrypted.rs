@@ -3131,6 +3131,7 @@ mod tests {
                 buffer: Vec::new(),
                 strict_kex: false,
                 output_held: false,
+                write_now: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,

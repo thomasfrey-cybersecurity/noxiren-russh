@@ -106,6 +106,9 @@ pub(crate) struct CommonSession<Config> {
     /// What is above the transport layer waits: our KEXINIT is written, and
     /// the key exchange has not come to where it may go on.
     pub(crate) output_held: bool,
+    /// What is held goes to the peer before the next message is handled:
+    /// sshd waits until it has written these messages.
+    pub(crate) write_now: bool,
     pub alive_timeouts: usize,
     pub received_data: bool,
     /// The sequence number of the packet being processed, which
@@ -333,6 +336,7 @@ impl<C> CommonSession<C> {
     pub(crate) fn unimplemented(&mut self) -> Result<(), crate::Error> {
         let seqn = self.received_seqn;
         debug!("unimplemented message, seqn {seqn}");
+        self.write_now = true;
         self.packet_writer.write_packet(|w| {
             msg::UNIMPLEMENTED.encode(w)?;
             seqn.encode(w)?;
@@ -380,6 +384,7 @@ impl<C> CommonSession<C> {
         message: &str,
         language_tag: &str,
     ) -> Result<(), crate::Error> {
+        self.write_now = true;
         let payload = |buf: &mut Vec<u8>| -> Result<(), crate::Error> {
             msg::DEBUG.encode(buf)?;
             (always_display as u8).encode(buf)?;

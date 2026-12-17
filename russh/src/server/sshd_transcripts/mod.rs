@@ -39,15 +39,6 @@ const DIFFERENT: &[(&str, &str)] = &[
         "the application grants window for input nobody reads as it comes, sshd \
          with whatever wakes it next",
     ),
-    ("channel, in one piece, a PING and a fatal message", "each message is answered before the next is read"),
-    ("channel, in one piece, a request and a disconnect", "each message is answered before the next is read"),
-    ("channel, in one piece, a request and a fatal message", "each message is answered before the next is read"),
-    ("channel, in one piece, close and a request", "each message is answered before the next is read"),
-    ("channel, in one piece, close and data", "each message is answered before the next is read"),
-    ("channel, in one piece, close and open", "each message is answered before the next is read"),
-    ("channel, in one piece, close twice", "each message is answered before the next is read"),
-    ("channel, in one piece, close, a global request and open", "each message is answered before the next is read"),
-    ("channel, in one piece, open and a fatal message", "each message is answered before the next is read"),
 ];
 
 /// How far a connection has come before a probe's first step.

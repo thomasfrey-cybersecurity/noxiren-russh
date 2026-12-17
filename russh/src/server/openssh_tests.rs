@@ -685,6 +685,25 @@ async fn output_that_waited_goes_out_together() {
     assert_eq!(raw.recv().await, message(EOF, &[0]));
 }
 
+/// More than one round holds is answered whole and in order.
+#[tokio::test]
+async fn what_a_client_sends_at_once_is_answered_in_rounds() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let pings: Vec<Vec<u8>> = (0..400u32)
+        .map(|number| {
+            let mut ping = vec![msg::PING];
+            encode_string(&mut ping, &number.to_be_bytes().repeat(250));
+            ping
+        })
+        .collect();
+    for ping in &pings {
+        raw.send(ping).await;
+    }
+    for ping in &pings {
+        assert_eq!(raw.recv().await[1..], ping[1..]);
+    }
+}
+
 /// 64 KiB of a channel's output wait for the client's window and not a byte
 /// more: what writes them waits then, and nothing else does.
 #[tokio::test]

@@ -196,6 +196,9 @@ pub struct Config {
     /// - after the client's `eow@openssh.com`, which
     ///   [`Handler::request_other`] gets, no more data is sent on the channel
     ///   and no end of file;
+    /// - the messages a client sent at once are handled before the answers
+    ///   are written, and one that ends the connection without a message takes
+    ///   the answers with it;
     /// - the connection ends by dropping the stream, without
     ///   `AsyncWrite::poll_shutdown`;
     /// - the application answers the client's channel opens in the handler
@@ -1688,6 +1691,7 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
         buffer: Vec::new(),
         strict_kex: false,
         output_held: false,
+        write_now: false,
         alive_timeouts: 0,
         received_data: false,
         received_seqn: 0,

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use channels::WindowSizeRef;
@@ -15,6 +16,10 @@ use crate::channel_output::{Room, Rooms};
 use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
 use crate::kex::{KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
+
+/// The most bytes of messages handled before the answers are written: what
+/// sshd reads at once (`PACKET_MAX_SIZE`).
+const MAX_ROUND: usize = 256 * 1024;
 
 /// A connected server session. This type is unique to a client.
 #[derive(Debug)]
@@ -877,7 +882,7 @@ impl Session {
         let mut peer_left = false;
 
         #[allow(clippy::panic)] // false positive in macro
-        while !self.common.disconnected {
+        'session: while !self.common.disconnected {
             self.common.received_data = false;
             let mut sent_keepalive = false;
 
@@ -936,77 +941,103 @@ impl Session {
 
             tokio::select! {
                 r = &mut reading => {
-                    let (stream_read, mut buffer, mut opening_cipher) = match r {
-                        Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
-                        Err(Error::PaddingLength(padding)) => {
-                            // OpenSSH tells the peer and waits until it is
-                            // written before it closes ("Corrupted padlen").
-                            self.common.disconnect(
-                                crate::Disconnect::ProtocolError,
-                                format!("Corrupted padlen {padding} on input."),
-                                "",
-                            )?;
-                            self.flush()?;
-                            crate::flush_or_timeout(
-                                &mut self.common.packet_writer,
-                                &mut stream_write,
-                                inactivity_timer.as_mut(),
-                            )
-                            .await?;
-                            return Err(Error::PaddingLength(padding).into());
+                    let mut read = r;
+                    // The bytes of the messages handled in this round.
+                    let mut round = 0usize;
+                    loop {
+                        let (stream_read, mut buffer, mut opening_cipher) = match read {
+                            Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
+                            Err(Error::PaddingLength(padding)) => {
+                                // OpenSSH tells the peer and waits until it is
+                                // written before it closes ("Corrupted padlen").
+                                self.common.disconnect(
+                                    crate::Disconnect::ProtocolError,
+                                    format!("Corrupted padlen {padding} on input."),
+                                    "",
+                                )?;
+                                self.flush()?;
+                                crate::flush_or_timeout(
+                                    &mut self.common.packet_writer,
+                                    &mut stream_write,
+                                    inactivity_timer.as_mut(),
+                                )
+                                .await?;
+                                return Err(Error::PaddingLength(padding).into());
+                            }
+                            Err(e) => return Err(e.into())
+                        };
+                        if buffer.buffer.len() < 5 {
+                            is_reading = Some((stream_read, buffer, opening_cipher));
+                            break 'session
                         }
-                        Err(e) => return Err(e.into())
-                    };
-                    if buffer.buffer.len() < 5 {
-                        is_reading = Some((stream_read, buffer, opening_cipher));
-                        break
-                    }
 
-                    // sshd ends a first key exchange in which the sequence
-                    // number comes round: strict key exchange counts on it.
-                    if buffer.seqn.0 == 0 && self.common.encrypted.is_none() {
-                        return Err(crate::Error::Inconsistent.into());
-                    }
-                    let mut pkt = self.maybe_decompress(&mut buffer)?;
+                        // sshd ends a first key exchange in which the sequence
+                        // number comes round: strict key exchange counts on it.
+                        if buffer.seqn.0 == 0 && self.common.encrypted.is_none() {
+                            return Err(crate::Error::Inconsistent.into());
+                        }
+                        let mut pkt = self.maybe_decompress(&mut buffer)?;
+                        round = round.saturating_add(pkt.buffer.len());
+                        let goes_on = self.handles_in_rounds();
+                        let global = pkt.buffer.first() == Some(&crate::msg::GLOBAL_REQUEST);
 
-                    match pkt.buffer.first() {
-                        None if !self.common.config.openssh_connection => (),
-                        Some(&crate::msg::DISCONNECT) => {
-                            debug!("the client disconnects");
-                            peer_left = true;
+                        match pkt.buffer.first() {
+                            None if !self.common.config.openssh_connection => (),
+                            Some(&crate::msg::DISCONNECT) => {
+                                debug!("the client disconnects");
+                                peer_left = true;
+                                break 'session;
+                            }
+                            _ => {
+                                self.common.received_data = true;
+                                // TODO it'd be cleaner to just pass cipher to reply()
+                                std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
+
+                                let kex_was_active = self.kex.active();
+                                match reply(&mut self, &mut handler, &mut pkt).await {
+                                    Ok(_) => {},
+                                    Err(e) => {
+                                        handler.message_failed(&pkt.buffer, &mut self).await;
+                                        return Err(e);
+                                    }
+                                }
+                                buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
+
+                                if kex_was_active && !self.kex.active() {
+                                    buffer.bytes = 0;
+                                } else if self.automatic_rekey_allowed()
+                                    && buffer.bytes >= self.common.config.limits.rekey_read_limit
+                                {
+                                    debug!("rekey read limit reached after {} inbound bytes", buffer.bytes);
+                                    if let Some(enc) = self.common.encrypted.as_mut() {
+                                        // flush checks this
+                                        enc.rekey_wanted = true;
+                                    }
+                                }
+
+                                std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
+                            }
+                        }
+                        reading.set(start_reading(stream_read, buffer, opening_cipher));
+                        if !goes_on
+ || self.common.disconnected
+ || round >= MAX_ROUND
+ || self.common.output_full()
+ {
                             break;
                         }
-                        _ => {
-                            self.common.received_data = true;
-                            // TODO it'd be cleaner to just pass cipher to reply()
-                            std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
-
-                            let kex_was_active = self.kex.active();
-                            match reply(&mut self, &mut handler, &mut pkt).await {
-                                Ok(_) => {},
-                                Err(e) => {
-                                    handler.message_failed(&pkt.buffer, &mut self).await;
-                                    return Err(e);
-                                }
-                            }
-                            buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
-
-                            if kex_was_active && !self.kex.active() {
-                                buffer.bytes = 0;
-                            } else if self.automatic_rekey_allowed()
-                                && buffer.bytes >= self.common.config.limits.rekey_read_limit
-                            {
-                                debug!("rekey read limit reached after {} inbound bytes", buffer.bytes);
-                                if let Some(enc) = self.common.encrypted.as_mut() {
-                                    // flush checks this
-                                    enc.rekey_wanted = true;
-                                }
-                            }
-
-                            std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
+                        self.flush()?;
+                        if global || std::mem::take(&mut self.common.write_now) {
+                            self.write_output(&mut stream_write, inactivity_timer.as_mut())
+                                .await?;
+                        }
+                        // What was read already, or can be without waiting.
+                        let next = std::future::poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx)));
+                        match next.await {
+                            Poll::Ready(next) => read = next,
+                            Poll::Pending => break,
                         }
                     }
-                    reading.set(start_reading(stream_read, buffer, opening_cipher));
                 }
                 () = std::future::ready(()), if more_to_send => {}
                 Some(message) = self.disconnect_receiver.recv(), if self.leaving.is_none() => {
@@ -1172,6 +1203,20 @@ impl Session {
             self.dispatch_msg(msg)?;
         }
         Ok(())
+    }
+
+    /// Whether the messages the client sent at once are handled before any
+    /// answer is written: sshd does so once the client is authenticated
+    /// ([`Config::openssh_connection`]), and so a message that ends the
+    /// connection takes the answers to those before it with it.
+    fn handles_in_rounds(&self) -> bool {
+        self.common.config.openssh_connection
+            && !self.common.disconnected
+            && self
+                .common
+                .encrypted
+                .as_ref()
+                .is_some_and(|enc| matches!(enc.state, EncryptedState::Authenticated))
     }
 
     /// Whether the messages of the application are taken now. While a channel
@@ -2230,6 +2275,7 @@ pub(crate) mod tests {
                 buffer: Vec::new(),
                 strict_kex: false,
                 output_held: false,
+                write_now: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,
