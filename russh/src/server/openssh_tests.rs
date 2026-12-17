@@ -1052,3 +1052,87 @@ async fn grants_made_before_the_session_runs_go_out_as_one() {
     handle.grant_window(ChannelId(channel), 1).unwrap();
     raw.silent().await;
 }
+
+/// Output past what the server holds at once goes on without a packet of
+/// the client, as long as its window is open.
+#[tokio::test]
+async fn a_silent_client_gets_all_the_output_its_window_takes() {
+    for max_packet in [32768, 32000, 16384, 1000] {
+        let mut raw = Raw::connect(Options::default()).await;
+        let channel = raw.open_with(7, 1 << 24, max_packet).await;
+        let handle = raw.handle();
+        let total = 32 * 32 * 1024;
+        tokio::spawn(async move {
+            for _ in 0..32 {
+                let piece = vec![b'x'; 32 * 1024];
+                handle.data(ChannelId(channel), piece).await.unwrap();
+            }
+        });
+        let mut got = 0;
+        while got < total {
+            let packet = raw.recv().await;
+            assert_eq!(packet[0], DATA);
+            got += BigEndian::read_u32(&packet[5..9]) as usize;
+        }
+        assert_eq!(got, total);
+    }
+}
+
+/// What was sent before it goes out before the disconnect, and the caller
+/// does not wait for the client.
+#[tokio::test]
+async fn a_disconnect_follows_what_was_sent_before_it() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(7).await;
+    let handle = raw.handle();
+    for _ in 0..8 {
+        handle.data(ChannelId(channel), vec![b'x'; 60_000]).await.unwrap();
+    }
+    handle
+        .disconnect(Disconnect::ByApplication, "bye".into(), "".into())
+        .await
+        .unwrap();
+    let mut got = 0;
+    loop {
+        let packet = raw.recv().await;
+        if packet[0] == DISCONNECT {
+            break;
+        }
+        assert_eq!(packet[0], DATA);
+        got += BigEndian::read_u32(&packet[5..9]);
+    }
+    assert_eq!(got, 8 * 60_000);
+    raw.ended().await;
+}
+
+/// A client that opens no window or reads nothing puts a disconnect off for
+/// a limited time only.
+#[tokio::test]
+async fn a_stalling_client_is_disconnected_all_the_same() {
+    for window in [10, u32::MAX] {
+        let mut raw = Raw::connect(Options::default()).await;
+        let channel = raw.open_with(7, window, 32768).await;
+        let handle = raw.handle();
+        let producer = handle.clone();
+        let queued = tokio::spawn(async move {
+            while producer
+                .data(ChannelId(channel), vec![b'x'; 32 * 1024])
+                .await
+                .is_ok()
+            {}
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!queued.is_finished());
+        let started = tokio::time::Instant::now();
+        handle
+            .disconnect(Disconnect::ByApplication, "bye".into(), "".into())
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // The session has ended once its handles are refused.
+        tokio::time::timeout(Duration::from_secs(10), queued)
+            .await
+            .expect("still connected")
+            .unwrap();
+    }
+}

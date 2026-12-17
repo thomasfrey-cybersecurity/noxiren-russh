@@ -1432,9 +1432,11 @@ where
     let mut stream = SshRead::new(stream);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
+    let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
     let handle = server::session::Handle {
         priority_sender,
         sender,
+        disconnect_sender,
         channel_buffer_size: config.channel_buffer_size,
         window_grants: server::session::WindowGrants::default(),
     };
@@ -1445,6 +1447,8 @@ where
         common,
         priority_receiver,
         receiver,
+        disconnect_receiver,
+        leaving: None,
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,

@@ -516,6 +516,9 @@ pub(crate) struct ChannelParams {
     pending_data: std::collections::VecDeque<(bytes::Bytes, Option<u32>, usize)>,
     pending_eof: bool,
     pending_close: bool,
+    /// `exit-status` and `exit-signal` requests that go out behind
+    /// `pending_data`.
+    pending_exit: Vec<Vec<u8>>,
     /// Whether we have already sent `SSH_MSG_CHANNEL_CLOSE` for this channel
     /// and are awaiting the peer's `SSH_MSG_CHANNEL_CLOSE` (RFC 4254 §5.3).
     local_close_sent: bool,

@@ -91,14 +91,17 @@ fn test_write_packet_leaves_reusable_buffer_for_cold_path_packets() {
 #[test]
 fn reserve_cleartext_packet_output_reserves_output_capacity() {
     let mut writer = PacketWriter::clear();
-    let payload_bytes = 4096;
-    let packet_count = 4;
+    let packet = 1024 + PacketWriter::PACKET_PREFIX_LEN + writer.cipher.tag_len() + 32;
 
-    writer.reserve_cleartext_packet_output(payload_bytes, packet_count);
+    writer.reserve_cleartext_packet_output(1024, 4, usize::MAX);
+    assert!(writer.write_buffer.buffer.capacity() >= 4 * packet);
+    assert!(writer.write_buffer.buffer.capacity() < 8 * packet);
 
-    let expected = payload_bytes
-        + packet_count * (PacketWriter::PACKET_PREFIX_LEN + writer.cipher.tag_len() + 32);
-    assert!(writer.write_buffer.buffer.capacity() >= expected);
+    // As many packets as start within the room.
+    let mut writer = PacketWriter::clear();
+    writer.reserve_cleartext_packet_output(1024, usize::MAX, 4096);
+    assert!(writer.write_buffer.buffer.capacity() >= 4096 + packet);
+    assert!(writer.write_buffer.buffer.capacity() < 2 * (4096 + packet));
     assert!(writer.write_buffer.buffer.is_empty());
 }
 
@@ -108,7 +111,7 @@ fn reserve_cleartext_packet_output_ignores_compressed_writer() {
     let mut writer = PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress());
     let capacity = writer.write_buffer.buffer.capacity();
 
-    writer.reserve_cleartext_packet_output(4096, 4);
+    writer.reserve_cleartext_packet_output(1024, 4, usize::MAX);
 
     assert_eq!(writer.write_buffer.buffer.capacity(), capacity);
 }
@@ -537,10 +540,13 @@ impl PacketWriter {
         result
     }
 
+    /// Reserves output for up to `packet_count` packets of `payload_len`
+    /// bytes, as many as start within the next `room` bytes of it.
     pub(crate) fn reserve_cleartext_packet_output(
         &mut self,
-        payload_bytes: usize,
+        payload_len: usize,
         packet_count: usize,
+        room: usize,
     ) {
         if !matches!(&self.compress, Compress::None) {
             return;
@@ -549,8 +555,11 @@ impl PacketWriter {
         // Padding is cipher-dependent and rounded to the cipher block size.
         // Reserving a small fixed margin avoids repeated output-buffer growth
         // without coupling callers to individual cipher padding formulas.
-        let per_packet_margin = Self::PACKET_PREFIX_LEN + self.cipher.tag_len() + 32;
-        let additional = payload_bytes.saturating_add(packet_count.saturating_mul(per_packet_margin));
+        let packet = payload_len
+            .saturating_add(Self::PACKET_PREFIX_LEN + self.cipher.tag_len() + 32);
+        let additional = packet
+            .saturating_mul(packet_count)
+            .min(room.saturating_add(packet));
         self.write_buffer.buffer.reserve(additional);
     }
 

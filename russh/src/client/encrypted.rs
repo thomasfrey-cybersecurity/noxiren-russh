@@ -913,6 +913,7 @@ impl Session {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    pending_exit: Vec::new(),
                     local_close_sent: false,
                     peer_close_received: false,
                     window_opened: true,

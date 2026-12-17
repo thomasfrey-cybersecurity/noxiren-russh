@@ -23,6 +23,9 @@ pub struct Session {
     pub(crate) sender: Handle,
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
     pub(crate) receiver: Receiver<Msg>,
+    /// Where [`Handle::disconnect`] asks for the end of the connection.
+    pub(crate) disconnect_receiver: Receiver<Msg>,
+    pub(crate) leaving: Option<Leaving>,
     pub(crate) target_window_size: u32,
     pub(crate) pending_reads: Vec<crate::session::PendingPacket>,
     pub(crate) pending_len: u64,
@@ -35,6 +38,38 @@ pub struct Session {
     pub(crate) reserved_channels: std::collections::BTreeSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
+}
+
+/// How long a disconnect asked for through a [`Handle`] waits for what was
+/// sent before it: a peer that keeps its window shut, stops reading or does
+/// not finish a key exchange cannot put it off any further.
+pub(crate) const DISCONNECT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// How long the client has to close its side after a disconnect asked for
+/// through a [`Handle`].
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// A disconnect asked for through a [`Handle`], on its way out.
+#[derive(Debug)]
+pub(crate) struct Leaving {
+    /// The [`Msg::Disconnect`].
+    message: Option<Msg>,
+    /// How many messages of the application's queue still go before it.
+    behind: usize,
+    /// When it goes out whatever waits before it.
+    deadline: tokio::time::Instant,
+}
+
+impl Leaving {
+    /// Leave with the disconnect `message`, behind what the application
+    /// queued before it.
+    fn new(message: Msg, queue: &Receiver<Msg>) -> Self {
+        Self {
+            message: Some(message),
+            behind: queue.len(),
+            deadline: tokio::time::Instant::now() + DISCONNECT_GRACE,
+        }
+    }
 }
 
 /// The software and version a client's identification names, after
@@ -197,6 +232,9 @@ pub type ChannelOpenHandle = crate::ChannelOpenHandleInner<Msg>;
 pub struct Handle {
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
+    /// Apart from `sender`, which the session does not read while a key
+    /// exchange runs or a channel waits for its window.
+    pub(crate) disconnect_sender: Sender<Msg>,
     pub(crate) channel_buffer_size: usize,
     /// The window grants not yet applied, per channel: a grant adds to
     /// them, and only the first grant of a channel since its grants were
@@ -603,21 +641,29 @@ impl Handle {
             .map_err(|_| ())
     }
 
-    /// Allows a server to disconnect a client session
+    /// Allows a server to disconnect a client session.
+    ///
+    /// Never waits. The messages sent through handles before it go out
+    /// first, for at most 30 seconds: after that the session ends even if
+    /// the client keeps its window shut, reads nothing or leaves a key
+    /// exchange unanswered, and what still waits is dropped. A second call
+    /// changes nothing.
     pub async fn disconnect(
         &self,
         reason: Disconnect,
         description: String,
         language_tag: String,
     ) -> Result<(), Error> {
-        self.sender
-            .send(Msg::Disconnect {
-                reason,
-                description,
-                language_tag,
-            })
-            .await
-            .map_err(|_| Error::SendError)
+        use tokio::sync::mpsc::error::TrySendError;
+
+        match self.disconnect_sender.try_send(Msg::Disconnect {
+            reason,
+            description,
+            language_tag,
+        }) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Closed(_)) => Err(Error::SendError),
+        }
     }
 }
 
@@ -838,96 +884,42 @@ impl Session {
             self.common.received_data = false;
             let mut sent_keepalive = false;
 
-            // Drain messages already queued on the session channel (e.g. shell
-            // output pushed via `Handle::data()` from a spawned task) before
-            // blocking in `select!`. `select!` only handles one queued message
-            // per loop iteration, so a task producing faster than the loop
-            // drains falls behind. Capped so high-rate output can't starve
-            // client input (Ctrl+C, resize): once the cap is hit we fall through
-            // to `select!`, which picks up any client-side event first. Gated on
-            // `!kex.active()` to match the `select!` receiver arm.
-            const MAX_MESSAGES_PER_BATCH: usize = 64;
-            // Channel data the held-output limit left pending goes out
-            // once what was held is written, before the loop waits again:
-            // nothing else would wake it while the peer's window is open.
-            if !self.kex.active()
-                && self.common.packet_writer.buffered() == 0
-                && let Some(enc) = self.common.encrypted.as_mut()
-                && enc.write.is_empty()
-                && enc.has_any_pending_data()
+            if self.leaving.is_none()
+                && let Ok(message) = self.disconnect_receiver.try_recv()
             {
-                enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
-                let wrote = self.common.packet_writer.buffered() > 0
-                    || self.common.encrypted.as_ref().is_some_and(|enc| !enc.write.is_empty());
-                if wrote {
-                    self.flush()?;
-                    crate::flush_or_timeout(
-                        &mut self.common.packet_writer,
-                        &mut stream_write,
-                        inactivity_timer.as_mut(),
-                    )
-                    .await?;
-                    // As every other turn of the loop that sent no keepalive.
-                    if let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
-                        inactivity_timer.as_mut().as_pin_mut(),
-                        self.common.config.inactivity_timeout,
-                    ) {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + d);
-                    }
-                    continue;
-                }
+                self.leaving = Some(Leaving::new(message, &self.receiver));
             }
-            // Leave application messages in the bounded receiver once a peer's
-            // channel window is exhausted. Network reads remain active so a
-            // window adjustment can release the queued data.
-            if !self.kex.active() && !self.common.has_any_pending_data() {
-                let mut drained = 0;
-                // With `openssh_connection`, the data of a channel queued
-                // back to back goes out as one piece.
-                let mut joined = Joined::default();
-                while drained < MAX_MESSAGES_PER_BATCH {
-                    // Only Empty/Disconnected end the drain; both mean "nothing
-                    // more to hand off right now", so treat them the same.
-                    let msg = match self.priority_receiver.try_recv() {
-                        Ok(msg) => msg,
-                        Err(_) => match self.receiver.try_recv() {
-                            Ok(msg) => msg,
-                            Err(_) => break,
-                        },
-                    };
-                    drained += 1;
-                    let ready = if self.common.config.openssh_connection {
-                        joined.take(msg)
-                    } else {
-                        [Some(msg), None]
-                    };
-                    let mut dispatched = false;
-                    for msg in ready.into_iter().flatten() {
-                        self.dispatch_msg(msg)?;
-                        dispatched = true;
-                    }
-                    if dispatched && self.common.has_any_pending_data() {
-                        break;
-                    }
+            if !self.kex.active() {
+                // Channel data the held-output limit left pending goes out
+                // now that what was held is written.
+                if self.common.has_any_pending_data()
+                    && let Some(enc) = self.common.encrypted.as_mut()
+                {
+                    enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
                 }
-                if let Some(held) = joined.finish() {
-                    self.dispatch_msg(held)?;
-                }
-                if drained > 0 {
-                    self.flush()?;
-                    crate::flush_or_timeout(
-                        &mut self.common.packet_writer,
-                        &mut stream_write,
-                        inactivity_timer.as_mut(),
-                    )
-                    .await?;
-                }
-                // A drained Disconnect sets this; don't block in `select!` after.
-                if self.common.disconnected {
-                    continue;
-                }
+                self.take_queued()?;
+            }
+            if self.may_leave()
+                && let Some(message) = self.leaving.as_mut().and_then(|l| l.message.take())
+            {
+                self.dispatch_msg(message)?;
+            }
+            self.flush()?;
+            self.write_output(&mut stream_write, inactivity_timer.as_mut())
+                .await?;
+            // Don't block in `select!` after a disconnect.
+            if self.common.disconnected {
+                continue;
             }
 
+            // More of the pending data can go out: the turn ends at once,
+            // unless the peer sent something, which is looked at in between.
+            let more_to_send = !self.kex.active() && self.common.has_sendable_data();
+            let leave_timer = future_or_pending(
+                self.leaving.as_ref().map(|leaving| leaving.deadline),
+                tokio::time::sleep_until,
+            );
+            pin!(leave_timer);
             let rekey_timer = future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
 
@@ -997,6 +989,13 @@ impl Session {
                     }
                     reading.set(start_reading(stream_read, buffer, opening_cipher));
                 }
+                () = std::future::ready(()), if more_to_send => {}
+                Some(message) = self.disconnect_receiver.recv(), if self.leaving.is_none() => {
+                    self.leaving = Some(Leaving::new(message, &self.receiver));
+                }
+                () = &mut leave_timer => {
+                    debug!("the disconnect waits no longer");
+                }
                 () = &mut rekey_timer => {
                     // The flush after the select sees the elapsed limit.
                     debug!("rekey time limit reached");
@@ -1032,6 +1031,7 @@ impl Session {
                     while let Ok(reply) = self.priority_receiver.try_recv() {
                         self.dispatch_msg(reply)?;
                     }
+                    self.passed_one();
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
                         None => {
@@ -1041,13 +1041,8 @@ impl Session {
                 }
             }
             self.flush()?;
-
-            crate::flush_or_timeout(
-                &mut self.common.packet_writer,
-                &mut stream_write,
-                inactivity_timer.as_mut(),
-            )
-            .await?;
+            self.write_output(&mut stream_write, inactivity_timer.as_mut())
+                .await?;
 
             if self.common.received_data {
                 // Reset the number of failed keepalive attempts. We don't
@@ -1077,6 +1072,9 @@ impl Session {
         debug!("disconnected");
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
+        let close_timer =
+            future_or_pending(self.leaving.as_ref().map(|_| CLOSE_GRACE), tokio::time::sleep);
+        pin!(close_timer);
         loop {
             if let Some((stream_read, buffer, opening_cipher)) = is_reading.take() {
                 reading.set(start_reading(stream_read, buffer, opening_cipher));
@@ -1097,10 +1095,121 @@ impl Session {
                     debug!("timeout waiting for the client to close");
                     break;
                 }
+                () = &mut close_timer => {
+                    debug!("the client does not close");
+                    break;
+                }
             }
         }
 
         Ok(())
+    }
+
+    /// Take the messages already queued on the session channel (e.g. shell
+    /// output pushed via `Handle::data()` from a spawned task) before the
+    /// event loop blocks in `select!`. `select!` only handles one queued
+    /// message per loop iteration, so a task producing faster than the loop
+    /// drains falls behind. Not called during a key exchange, to match the
+    /// `select!` receiver arm.
+    ///
+    /// It ends once as much output is held as the limit allows, so that a
+    /// producer that refills the queue meanwhile cannot grow it further,
+    /// and at a number of messages, so that high-rate output can't starve
+    /// client input (Ctrl+C, resize). Messages stay in the bounded receiver
+    /// once a peer's channel window is exhausted; the network is still read,
+    /// so a window adjustment can release the queued data.
+    fn take_queued(&mut self) -> Result<(), Error> {
+        const MAX_MESSAGES_PER_BATCH: usize = 64;
+
+        if self.common.has_any_pending_data() {
+            return Ok(());
+        }
+        // With `openssh_connection`, the data of a channel queued back to
+        // back goes out as one piece.
+        let mut joined = Joined::default();
+        for _ in 0..MAX_MESSAGES_PER_BATCH {
+            if self.common.output_full() {
+                break;
+            }
+            // Only Empty/Disconnected end the drain; both mean "nothing
+            // more to hand off right now", so treat them the same.
+            let msg = match self.priority_receiver.try_recv() {
+                Ok(msg) => msg,
+                Err(_) => match self.receiver.try_recv() {
+                    Ok(msg) => {
+                        self.passed_one();
+                        msg
+                    }
+                    Err(_) => break,
+                },
+            };
+            let ready = if self.common.config.openssh_connection {
+                joined.take(msg)
+            } else {
+                [Some(msg), None]
+            };
+            let mut dispatched = false;
+            for msg in ready.into_iter().flatten() {
+                self.dispatch_msg(msg)?;
+                dispatched = true;
+            }
+            if dispatched && self.common.has_any_pending_data() {
+                break;
+            }
+        }
+        if let Some(held) = joined.finish() {
+            self.dispatch_msg(held)?;
+        }
+        Ok(())
+    }
+
+    /// Note that a message of the application's queue was taken.
+    fn passed_one(&mut self) {
+        if let Some(leaving) = self.leaving.as_mut() {
+            leaving.behind = leaving.behind.saturating_sub(1);
+        }
+    }
+
+    /// Whether the disconnect asked for through a handle goes out now.
+    fn may_leave(&self) -> bool {
+        self.leaving.as_ref().is_some_and(|leaving| {
+            leaving.deadline <= tokio::time::Instant::now()
+                || (leaving.behind == 0
+                    && !self.kex.active()
+                    && !self.common.has_any_pending_data())
+        })
+    }
+
+    /// Write what is held to the peer, for as long as the inactivity timer
+    /// and a disconnect asked for meanwhile allow.
+    async fn write_output<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        inactivity_timer: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<(), Error> {
+        if self.common.packet_writer.buffered() == 0 {
+            return Ok(());
+        }
+        let written =
+            crate::flush_or_timeout(&mut self.common.packet_writer, stream, inactivity_timer);
+        pin!(written);
+        loop {
+            let leave_timer = future_or_pending(
+                self.leaving.as_ref().map(|leaving| leaving.deadline),
+                tokio::time::sleep_until,
+            );
+            tokio::select! {
+                biased;
+                r = &mut written => return r,
+                Some(message) = self.disconnect_receiver.recv(), if self.leaving.is_none() => {
+                    self.leaving = Some(Leaving::new(message, &self.receiver));
+                }
+                () = leave_timer => {
+                    debug!("the peer does not read, ending without a disconnect message");
+                    return Err(Error::Disconnect);
+                }
+            }
+        }
     }
 
     /// Get a handle to this session.
@@ -1227,8 +1336,10 @@ impl Session {
     }
 
     pub fn flush_pending(&mut self, channel: ChannelId) -> Result<usize, Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            enc.flush_pending(channel)
+        let is_rekeying = self.kex.active();
+        let common = &mut self.common;
+        if let Some(enc) = common.encrypted.as_mut() {
+            enc.flush_pending_with_writer(&mut common.packet_writer, channel, is_rekeying)
         } else {
             Ok(0)
         }
@@ -1573,30 +1684,23 @@ impl Session {
         Ok(())
     }
 
-    /// Send the exit status of a program.
+    /// Send the exit status of a program, behind the data sent before it.
+    /// With [`Config::openssh_connection`] it goes out at once, as sshd
+    /// sends it, ahead of data that still waits for the client's window.
     pub fn exit_status_request(
         &mut self,
         channel: ChannelId,
         exit_status: u32,
     ) -> Result<(), Error> {
-        if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
-            && !channel.local_close_sent
-        {
-            assert!(channel.confirmed);
-            push_packet!(enc.write, {
-                msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
-
-                channel.recipient_channel.encode(&mut enc.write)?;
-                "exit-status".encode(&mut enc.write)?;
-                0u8.encode(&mut enc.write)?;
-                exit_status.encode(&mut enc.write)?;
-            })
-        }
-        Ok(())
+        self.exit_request(channel, "exit-status", |message| {
+            exit_status.encode(message)?;
+            Ok(())
+        })
     }
 
-    /// If the program was killed by a signal, send the details about the signal to the client.
+    /// If the program was killed by a signal, send the details about the
+    /// signal to the client, in the order of
+    /// [`Self::exit_status_request`].
     pub fn exit_signal_request(
         &mut self,
         channel: ChannelId,
@@ -1605,22 +1709,36 @@ impl Session {
         error_message: &str,
         language_tag: &str,
     ) -> Result<(), Error> {
+        self.exit_request(channel, "exit-signal", |message| {
+            signal.name().encode(message)?;
+            (core_dumped as u8).encode(message)?;
+            error_message.encode(message)?;
+            language_tag.encode(message)?;
+            Ok(())
+        })
+    }
+
+    fn exit_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        body: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = enc.channels.get(&id)
             && !channel.local_close_sent
         {
             assert!(channel.confirmed);
-            push_packet!(enc.write, {
-                msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
-
-                channel.recipient_channel.encode(&mut enc.write)?;
-                "exit-signal".encode(&mut enc.write)?;
-                0u8.encode(&mut enc.write)?;
-                signal.name().encode(&mut enc.write)?;
-                (core_dumped as u8).encode(&mut enc.write)?;
-                error_message.encode(&mut enc.write)?;
-                language_tag.encode(&mut enc.write)?;
-            })
+            let mut message = vec![msg::CHANNEL_REQUEST];
+            channel.recipient_channel.encode(&mut message)?;
+            name.encode(&mut message)?;
+            0u8.encode(&mut message)?;
+            body(&mut message)?;
+            if self.common.config.openssh_connection {
+                push_packet!(enc.write, enc.write.extend_from_slice(&message));
+            } else {
+                enc.exit_behind_data(id, message);
+            }
         }
         Ok(())
     }
@@ -1980,9 +2098,11 @@ mod tests {
         let config = Arc::new(crate::server::Config::default());
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
+        let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
             priority_sender,
             sender,
+            disconnect_sender,
             channel_buffer_size: config.channel_buffer_size,
             window_grants: WindowGrants::default(),
         };
@@ -2029,6 +2149,8 @@ mod tests {
             sender: handle,
             priority_receiver,
             receiver,
+            disconnect_receiver,
+            leaving: None,
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
@@ -2263,6 +2385,36 @@ mod tests {
         );
     }
 
+    /// A client that leaves a key exchange unanswered puts a disconnect off
+    /// for a limited time only.
+    #[tokio::test]
+    async fn a_disconnect_does_not_wait_for_a_key_exchange() {
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        session.begin_rekey().unwrap();
+        let handle = session.handle();
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let event_loop = tokio::spawn(session.run(SshRead::new(stream), TestHandler));
+        handle
+            .disconnect(Disconnect::ByApplication, "bye".into(), "".into())
+            .await
+            .unwrap();
+        let mut types = Vec::new();
+        while types.last() != Some(&msg::DISCONNECT) {
+            let mut buffer = SSHBuffer::new();
+            let mut opening_key = cipher::clear::Key;
+            let packet = cipher::read(&mut peer, &mut buffer, &mut opening_key);
+            tokio::time::timeout(Duration::from_secs(5), packet)
+                .await
+                .expect("no disconnect")
+                .unwrap();
+            types.push(buffer.buffer[5]);
+        }
+        assert_eq!(types, [msg::KEXINIT, msg::DISCONNECT]);
+        drop(peer);
+        event_loop.await.unwrap().unwrap();
+    }
+
     // manual receive window (Config::manual_window): the rekey bound
 
     fn channel_data(payload: usize) -> Vec<u8> {
@@ -2297,6 +2449,7 @@ mod tests {
             pending_data: VecDeque::new(),
             pending_eof: false,
             pending_close: false,
+            pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
             window_opened: true,
@@ -2411,6 +2564,63 @@ mod tests {
             reply_during_rekey(&mut session, channel_data(PACKET as usize)).await,
             Err(crate::Error::Pending)
         ));
+    }
+
+    /// The data packets and the types of the others, in order, `session`
+    /// writes to a peer whose window is open.
+    fn written(session: &mut Session) -> Vec<(u8, usize)> {
+        let mut packets = Vec::new();
+        loop {
+            session.flush().unwrap();
+            let out = std::mem::take(&mut session.common.packet_writer.buffer().buffer);
+            let mut cursor = 0;
+            while cursor < out.len() {
+                let len = u32::from_be_bytes(out[cursor..cursor + 4].try_into().unwrap()) as usize;
+                let padding = out[cursor + 4] as usize;
+                packets.push((out[cursor + 5], len - 1 - padding));
+                cursor += 4 + len;
+            }
+            let common = &mut session.common;
+            let enc = common.encrypted.as_mut().unwrap();
+            enc.flush_all_pending_with_writer(&mut common.packet_writer, false)
+                .unwrap();
+            if common.packet_writer.buffered() == 0
+                && common.encrypted.as_ref().unwrap().write.is_empty()
+            {
+                return packets;
+            }
+        }
+    }
+
+    /// An exit status or signal sent after data follows all of it, also
+    /// past what the server holds to be written at once.
+    #[test]
+    fn the_exit_of_a_program_follows_its_output() {
+        for signal in [false, true] {
+            let mut session = authenticated_session();
+            allow_rekey(&mut session, crate::Limits::default());
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.output_limit = crate::session::MAX_HELD_OUTPUT;
+            let mut channel = open_channel(7, 0, true);
+            channel.recipient_window_size = 1 << 24;
+            channel.recipient_maximum_packet_size = 32 * 1024;
+            enc.channels.insert(ChannelId(7), channel);
+            let id = ChannelId(7);
+            session.data(id, vec![b'x'; 1 << 20]).unwrap();
+            if signal {
+                session
+                    .exit_signal_request(id, Sig::KILL, false, "", "")
+                    .unwrap();
+            } else {
+                session.exit_status_request(id, 0).unwrap();
+            }
+            session.eof(id).unwrap();
+            session.close(id).unwrap();
+            let types: Vec<u8> = written(&mut session).iter().map(|(t, _)| *t).collect();
+            let mut expected = vec![msg::CHANNEL_DATA; 32];
+            expected.extend([msg::CHANNEL_REQUEST, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]);
+            assert_eq!(types, expected);
+        }
     }
 
     #[test]

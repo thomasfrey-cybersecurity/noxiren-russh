@@ -160,6 +160,27 @@ impl<C> CommonSession<C> {
             .is_some_and(Encrypted::has_any_pending_data)
     }
 
+    /// Whether a channel holds data its peer's window has room for: what
+    /// [`Encrypted::output_limit`] left behind.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_sendable_data(&self) -> bool {
+        self.encrypted
+            .as_ref()
+            .is_some_and(Encrypted::has_sendable_data)
+    }
+
+    /// Whether the session holds as much output as it may before it takes
+    /// more from its channels.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn output_full(&self) -> bool {
+        self.encrypted.as_ref().is_some_and(|enc| {
+            self.packet_writer
+                .buffered()
+                .saturating_add(enc.write.len() - enc.write_cursor)
+                >= enc.output_limit
+        })
+    }
+
     /// Channel-scoped messages (`CHANNEL_DATA`, `CHANNEL_EOF`, `CHANNEL_CLOSE`,
     /// `CHANNEL_REQUEST`, ...) operate on an already-open channel. An
     /// authenticated peer must not be able to drive channel callbacks
@@ -423,6 +444,7 @@ impl Encrypted {
             return Ok(false);
         }
         ch.pending_data.clear();
+        ch.pending_exit.clear();
         ch.pending_eof = false;
         if std::mem::take(&mut ch.pending_close) {
             self.close(channel)?;
@@ -622,7 +644,7 @@ impl Encrypted {
     ) -> Result<ChannelFlushResult, crate::Error> {
         let mut pending_size = 0;
         while let Some((buf, a, from)) = channel.pending_data.pop_front() {
-            let size = Self::data_noqueue(write, channel, &buf, a, from, limit, 0)?;
+            let size = Self::data_noqueue(write, channel, &buf, a, from, limit)?;
             pending_size += size;
             if from + size < buf.len() {
                 channel.pending_data.push_front((buf, a, from + size));
@@ -635,23 +657,19 @@ impl Encrypted {
     }
 
     fn flush_channel_with_writer(
-        write: &mut Vec<u8>,
         writer: &mut PacketWriter,
         channel: &mut ChannelParams,
         is_rekeying: bool,
         limit: usize,
     ) -> Result<ChannelFlushResult, crate::Error> {
+        // RFC 4253 s7.1 allows only transport-layer messages between KEXINIT
+        // and NEWKEYS: the data stays in the channel until the kex completes.
+        if is_rekeying && !channel.pending_data.is_empty() {
+            return Ok(ChannelFlushResult::Incomplete { wrote: 0 });
+        }
         let mut pending_size = 0;
         while let Some((buf, a, from)) = channel.pending_data.pop_front() {
-            // While a kex is in flight, stage into `write` instead of the wire:
-            // RFC 4253 s7.1 allows only transport-layer messages between
-            // KEXINIT and NEWKEYS, and `Encrypted::flush` holds `write` back
-            // until the kex completes.
-            let size = if write.is_empty() && !is_rekeying {
-                Self::data_noqueue_direct(writer, channel, &buf, a, from, limit)?
-            } else {
-                Self::data_noqueue(write, channel, &buf, a, from, limit, writer.buffered())?
-            };
+            let size = Self::data_noqueue_direct(writer, channel, &buf, a, from, limit)?;
             pending_size += size;
             if from + size < buf.len() {
                 channel.pending_data.push_front((buf, a, from + size));
@@ -674,6 +692,14 @@ impl Encrypted {
             pending_close,
         } = flush_result
         {
+            let exit = self
+                .channels
+                .get_mut(&channel)
+                .map(|channel| std::mem::take(&mut channel.pending_exit))
+                .unwrap_or_default();
+            for message in exit {
+                push_packet!(self.write, self.write.extend_from_slice(&message));
+            }
             if pending_eof {
                 self.eof(channel)?;
             }
@@ -684,6 +710,17 @@ impl Encrypted {
         Ok(())
     }
 
+    /// Send the `exit-status` or `exit-signal` request `message` behind the
+    /// data that still waits on `channel`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn exit_behind_data(&mut self, channel: ChannelId, message: Vec<u8>) {
+        match self.channels.get_mut(&channel) {
+            Some(channel) if !channel.pending_data.is_empty() => channel.pending_exit.push(message),
+            _ => push_packet!(self.write, self.write.extend_from_slice(&message)),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn flush_pending(&mut self, channel: ChannelId) -> Result<usize, crate::Error> {
         let flush_result = match self.channels.get_mut(&channel) {
             Some(ch) => Self::flush_channel(&mut self.write, ch, self.output_limit)?,
@@ -700,9 +737,11 @@ impl Encrypted {
         channel: ChannelId,
         is_rekeying: bool,
     ) -> Result<usize, crate::Error> {
+        if !is_rekeying {
+            self.seal_waiting(writer)?;
+        }
         let flush_result = match self.channels.get_mut(&channel) {
             Some(ch) => Self::flush_channel_with_writer(
-                &mut self.write,
                 writer,
                 ch,
                 is_rekeying,
@@ -750,10 +789,20 @@ impl Encrypted {
             .any(|channel| !channel.pending_data.is_empty())
     }
 
+    fn has_sendable_data(&self) -> bool {
+        self.channels.values().any(|channel| {
+            channel.pending_data.front().is_some_and(|(buf, _, from)| {
+                *from >= buf.len()
+                    || (channel.recipient_window_size > 0
+                        && channel.recipient_maximum_packet_size > 0)
+            })
+        })
+    }
+
     /// Push the largest amount of `&buf0[from..]` that can fit into
     /// the window, dividing it into packets if it is too large, and
-    /// return the length that was written. Once `held` and `write` hold
-    /// `limit` bytes, the packet written is the last.
+    /// return the length that was written. Once `write` holds `limit`
+    /// bytes, the packet written is the last.
     fn data_noqueue(
         write: &mut Vec<u8>,
         channel: &mut ChannelParams,
@@ -761,7 +810,6 @@ impl Encrypted {
         a: Option<u32>,
         from: usize,
         limit: usize,
-        held: usize,
     ) -> Result<usize, crate::Error> {
         if from >= buf0.len() {
             return Ok(0);
@@ -786,7 +834,11 @@ impl Encrypted {
         write.reserve(
             buf_len
                 .saturating_add(packet_count.saturating_mul(packet_overhead))
-                .min(limit.saturating_add(max_packet_size + packet_overhead)),
+                .min(
+                    limit
+                        .saturating_add(max_packet_size)
+                        .saturating_add(packet_overhead),
+                ),
         );
 
         while !buf.is_empty() {
@@ -817,7 +869,7 @@ impl Encrypted {
             {
                 buf = &buf[off..]
             }
-            if held.saturating_add(write.len()) >= limit {
+            if write.len() >= limit {
                 break;
             }
         }
@@ -825,6 +877,9 @@ impl Encrypted {
         Ok(buf_len - buf.len())
     }
 
+    /// As [`Self::data_noqueue`], sealing each packet into `writer` at once.
+    /// Nothing is written while `writer` holds `limit` bytes or more, so it
+    /// never holds more than that and one packet.
     fn data_noqueue_direct(
         writer: &mut PacketWriter,
         channel: &mut ChannelParams,
@@ -855,16 +910,17 @@ impl Encrypted {
             Some(_) => 1 + 4 + 4 + 4,
         };
         // Reserve for what the limit lets out, not for the whole window.
-        let fitting = limit / (channel_payload_overhead + max_packet_size.min(buf_len)) + 1;
-        let packets = packet_count.min(fitting);
+        let room = limit.saturating_sub(writer.buffered());
+        if room == 0 {
+            return Ok(0);
+        }
         writer.reserve_cleartext_packet_output(
-            buf_len
-                .min(packets.saturating_mul(max_packet_size))
-                .saturating_add(packets.saturating_mul(channel_payload_overhead)),
-            packets,
+            channel_payload_overhead + max_packet_size.min(buf_len),
+            packet_count,
+            room,
         );
 
-        while !buf.is_empty() {
+        while !buf.is_empty() && writer.buffered() < limit {
             let off = std::cmp::min(buf.len(), max_packet_size);
             match a {
                 None => writer.write_packet(|packet| {
@@ -888,9 +944,6 @@ impl Encrypted {
             {
                 buf = &buf[off..]
             }
-            if writer.buffered() >= limit {
-                break;
-            }
         }
         Ok(buf_len - buf.len())
     }
@@ -902,25 +955,7 @@ impl Encrypted {
         buf0: impl Into<Bytes>,
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
-        let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            assert!(channel.confirmed);
-            if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
-                return Ok(());
-            }
-            if !channel.pending_data.is_empty() || is_rekeying {
-                channel.pending_data.push_back((buf0, None, 0));
-                return Ok(());
-            }
-            let buf_len =
-                Self::data_noqueue(&mut self.write, channel, &buf0, None, 0, self.output_limit, 0)?;
-            if buf_len < buf0.len() {
-                channel.pending_data.push_back((buf0, None, buf_len))
-            }
-        } else {
-            debug!("{channel:?} not saved for this session");
-        }
-        Ok(())
+        self.queue_data(None, channel, None, buf0.into(), is_rekeying)
     }
 
     pub fn data_with_writer(
@@ -930,36 +965,7 @@ impl Encrypted {
         buf0: impl Into<Bytes>,
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
-        let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            assert!(channel.confirmed);
-            if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
-                return Ok(());
-            }
-            if !channel.pending_data.is_empty() || is_rekeying {
-                channel.pending_data.push_back((buf0, None, 0));
-                return Ok(());
-            }
-            let buf_len = if self.write.is_empty() {
-                Self::data_noqueue_direct(writer, channel, &buf0, None, 0, self.output_limit)?
-            } else {
-                Self::data_noqueue(
-                    &mut self.write,
-                    channel,
-                    &buf0,
-                    None,
-                    0,
-                    self.output_limit,
-                    writer.buffered(),
-                )?
-            };
-            if buf_len < buf0.len() {
-                channel.pending_data.push_back((buf0, None, buf_len))
-            }
-        } else {
-            debug!("{channel:?} not saved for this session");
-        }
-        Ok(())
+        self.queue_data(Some(writer), channel, None, buf0.into(), is_rekeying)
     }
 
     #[allow(dead_code)]
@@ -970,30 +976,7 @@ impl Encrypted {
         buf0: impl Into<Bytes>,
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
-        let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            assert!(channel.confirmed);
-            if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
-                return Ok(());
-            }
-            if !channel.pending_data.is_empty() || is_rekeying {
-                channel.pending_data.push_back((buf0, Some(ext), 0));
-                return Ok(());
-            }
-            let buf_len = Self::data_noqueue(
-                &mut self.write,
-                channel,
-                &buf0,
-                Some(ext),
-                0,
-                self.output_limit,
-                0,
-            )?;
-            if buf_len < buf0.len() {
-                channel.pending_data.push_back((buf0, Some(ext), buf_len))
-            }
-        }
-        Ok(())
+        self.queue_data(None, channel, Some(ext), buf0.into(), is_rekeying)
     }
 
     pub fn extended_data_with_writer(
@@ -1004,33 +987,73 @@ impl Encrypted {
         buf0: impl Into<Bytes>,
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
-        let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            assert!(channel.confirmed);
-            if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
-                return Ok(());
-            }
-            if !channel.pending_data.is_empty() || is_rekeying {
-                channel.pending_data.push_back((buf0, Some(ext), 0));
-                return Ok(());
-            }
-            let buf_len = if self.write.is_empty() {
-                Self::data_noqueue_direct(writer, channel, &buf0, Some(ext), 0, self.output_limit)?
-            } else {
-                Self::data_noqueue(
-                    &mut self.write,
-                    channel,
-                    &buf0,
-                    Some(ext),
-                    0,
-                    self.output_limit,
-                    writer.buffered(),
-                )?
-            };
-            if buf_len < buf0.len() {
-                channel.pending_data.push_back((buf0, Some(ext), buf_len))
-            }
+        self.queue_data(Some(writer), channel, Some(ext), buf0.into(), is_rekeying)
+    }
+
+    /// Send what the window and `output_limit` let out of `buf0`, sealed
+    /// into `writer` or, without one, staged in `write`. The rest waits in
+    /// the channel, as all of it does behind data that waits already and
+    /// during a key exchange.
+    fn queue_data(
+        &mut self,
+        writer: Option<&mut PacketWriter>,
+        id: ChannelId,
+        ext: Option<u32>,
+        buf0: Bytes,
+        is_rekeying: bool,
+    ) -> Result<(), crate::Error> {
+        let Some(channel) = self.channels.get_mut(&id) else {
+            debug!("{id:?} not saved for this session");
+            return Ok(());
+        };
+        assert!(channel.confirmed);
+        if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
+            return Ok(());
         }
+        if !channel.pending_data.is_empty() || is_rekeying {
+            channel.pending_data.push_back((buf0, ext, 0));
+            return Ok(());
+        }
+        let limit = self.output_limit;
+        let sent = match writer {
+            Some(writer) => {
+                // What waits in `write` goes first.
+                self.seal_waiting(writer)?;
+                let Some(channel) = self.channels.get_mut(&id) else {
+                    return Ok(());
+                };
+                Self::data_noqueue_direct(writer, channel, &buf0, ext, 0, limit)?
+            }
+            None => Self::data_noqueue(&mut self.write, channel, &buf0, ext, 0, limit)?,
+        };
+        if sent < buf0.len()
+            && let Some(channel) = self.channels.get_mut(&id)
+        {
+            channel.pending_data.push_back((buf0, ext, sent));
+        }
+        Ok(())
+    }
+
+    /// Seal the messages waiting in `write`, which must not happen during a
+    /// key exchange: `write` holds connection layer messages.
+    fn seal_waiting(&mut self, writer: &mut PacketWriter) -> Result<(), crate::Error> {
+        while self.write_cursor < self.write.len() {
+            // Read a single packet, encrypt and send it.
+            #[allow(clippy::indexing_slicing)] // length checked
+            let len = BigEndian::read_u32(&self.write[self.write_cursor..]) as usize;
+            #[allow(clippy::indexing_slicing)]
+            let to_write = &self.write[(self.write_cursor + 4)..(self.write_cursor + 4 + len)];
+            trace!(
+                "session_write_encrypted, msg type {:?}, len {}",
+                to_write.first(),
+                to_write.len()
+            );
+
+            writer.packet_raw(to_write)?;
+            self.write_cursor += 4 + len
+        }
+        self.write_cursor = 0;
+        self.write.clear();
         Ok(())
     }
 
@@ -1048,28 +1071,7 @@ impl Encrypted {
         }
 
         // If there are pending packets (and we've not started to rekey), flush them.
-        {
-            while self.write_cursor < self.write.len() {
-                // Read a single packet, encrypt and send it.
-                #[allow(clippy::indexing_slicing)] // length checked
-                let len = BigEndian::read_u32(&self.write[self.write_cursor..]) as usize;
-                #[allow(clippy::indexing_slicing)]
-                let to_write = &self.write[(self.write_cursor + 4)..(self.write_cursor + 4 + len)];
-                trace!(
-                    "session_write_encrypted, msg type {:?}, len {}",
-                    to_write.first(),
-                    to_write.len()
-                );
-
-                writer.packet_raw(to_write)?;
-                self.write_cursor += 4 + len
-            }
-        }
-        if self.write_cursor >= self.write.len() {
-            // If all packets have been written, clear.
-            self.write_cursor = 0;
-            self.write.clear();
-        }
+        self.seal_waiting(writer)?;
 
         if self.kex.skip_exchange() {
             return Ok(false);
@@ -1127,6 +1129,7 @@ impl Encrypted {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    pending_exit: Vec::new(),
                     local_close_sent: false,
                     peer_close_received: false,
                     window_opened: true,
@@ -1264,6 +1267,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
             window_opened: true,
@@ -1324,6 +1328,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
             window_opened: true,
@@ -1706,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_with_writer_falls_back_when_write_queue_nonempty() {
+    fn flush_pending_with_writer_sends_what_waits_first() {
         let channel_id = ChannelId(9);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1719,9 +1724,9 @@ mod tests {
             .flush_pending_with_writer(&mut writer, channel_id, false)
             .unwrap();
 
-        assert!(writer.buffer().buffer.is_empty());
+        assert!(encrypted.write.is_empty());
         assert_eq!(
-            packet_types(&encrypted.write),
+            clear_packet_types(&writer.buffer().buffer),
             vec![msg::REQUEST_SUCCESS, msg::CHANNEL_DATA]
         );
     }
@@ -1797,8 +1802,13 @@ mod tests {
             .flush(&Limits::default(), &mut writer, true)
             .unwrap();
         assert!(clear_packet_types(&writer.buffer().buffer).is_empty());
+        // The data waits in its channel, not in what is sent after the kex.
+        assert!(encrypted.write.is_empty());
 
         // ...and it all comes out, in order, once the kex is done.
+        encrypted
+            .flush_all_pending_with_writer(&mut writer, false)
+            .unwrap();
         encrypted
             .flush(&Limits::default(), &mut writer, false)
             .unwrap();
@@ -1858,6 +1868,76 @@ mod tests {
             cursor += 4 + len;
         }
         assert_eq!(data, payload);
+    }
+
+    /// A writer that seals as a connection does after its key exchange.
+    fn sealing_writer() -> PacketWriter {
+        let cipher = crate::cipher::CIPHERS
+            .get(&crate::cipher::CHACHA20_POLY1305)
+            .unwrap();
+        let mac = mac::MACS.get(&mac::NONE).unwrap();
+        let key = vec![7; cipher.key_len()];
+        let nonce = vec![7; cipher.nonce_len()];
+        PacketWriter::new(
+            cipher.make_sealing_key(&key, &nonce, &[], *mac),
+            crate::compression::Compress::None,
+        )
+    }
+
+    /// The limit on the output held counts what goes on the wire, also
+    /// for data sent while another message waits to be sealed.
+    #[test]
+    fn the_output_held_behind_a_waiting_message_is_bounded_on_the_wire() {
+        let channel_id = ChannelId(23);
+        for extended in [false, true] {
+            let mut encrypted = test_encrypted();
+            encrypted.output_limit = super::MAX_HELD_OUTPUT;
+            let mut channel = test_channel_windowed(channel_id, 44, u32::MAX, false, false);
+            channel.pending_data.clear();
+            channel.recipient_maximum_packet_size = 1;
+            encrypted.channels.insert(channel_id, channel);
+            push_packet!(encrypted.write, encrypted.write.push(msg::REQUEST_SUCCESS));
+            let mut writer = sealing_writer();
+            let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+            if extended {
+                encrypted
+                    .extended_data_with_writer(&mut writer, channel_id, 1, payload, false)
+                    .unwrap();
+            } else {
+                encrypted
+                    .data_with_writer(&mut writer, channel_id, payload, false)
+                    .unwrap();
+            }
+            encrypted
+                .flush(&Limits::default(), &mut writer, false)
+                .unwrap();
+            assert!(encrypted.write.is_empty());
+            assert!(encrypted.has_pending_data(channel_id));
+            let held = writer.buffered();
+            assert!(
+                (super::MAX_HELD_OUTPUT..super::MAX_HELD_OUTPUT + 64).contains(&held),
+                "{held}"
+            );
+        }
+    }
+
+    /// What is reserved for the packets of a piece stays near what the
+    /// limit lets out, whatever the packet size.
+    #[test]
+    fn the_output_reserved_for_one_byte_packets_is_bounded() {
+        let channel_id = ChannelId(24);
+        let mut encrypted = test_encrypted();
+        encrypted.output_limit = super::MAX_HELD_OUTPUT;
+        let mut channel = test_channel_windowed(channel_id, 44, u32::MAX, false, false);
+        channel.pending_data.clear();
+        channel.recipient_maximum_packet_size = 1;
+        encrypted.channels.insert(channel_id, channel);
+        let mut writer = sealing_writer();
+        encrypted
+            .data_with_writer(&mut writer, channel_id, vec![b'x'; 32 * 1024], false)
+            .unwrap();
+        let reserved = writer.buffer().buffer.capacity();
+        assert!(reserved <= 2 * super::MAX_HELD_OUTPUT, "{reserved}");
     }
 
     #[test]
@@ -1927,36 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn data_direct_is_disabled_when_write_queue_nonempty() {
-        let channel_id = ChannelId(22);
-        let mut encrypted = test_encrypted();
-        encrypted
-            .channels
-            .insert(channel_id, test_ready_channel(channel_id, 44));
-        push_packet!(encrypted.write, encrypted.write.push(msg::REQUEST_SUCCESS));
-
-        let mut writer = PacketWriter::clear();
-        encrypted
-            .data_with_writer(&mut writer, channel_id, Bytes::from_static(b"new"), false)
-            .unwrap();
-
-        assert!(writer.buffer().buffer.is_empty());
-        assert_eq!(
-            packet_types(&encrypted.write),
-            vec![msg::REQUEST_SUCCESS, msg::CHANNEL_DATA]
-        );
-
-        encrypted
-            .flush(&Limits::default(), &mut writer, false)
-            .unwrap();
-        assert_eq!(
-            clear_packet_types(&writer.buffer().buffer),
-            vec![msg::REQUEST_SUCCESS, msg::CHANNEL_DATA]
-        );
-    }
-
-    #[test]
-    fn data_staged_large_payload_when_write_queue_nonempty_preserves_order_and_chunks() {
+    fn data_direct_follows_what_waits_to_be_sealed() {
         let channel_id = ChannelId(26);
         let mut encrypted = test_encrypted();
         let mut channel = test_ready_channel(channel_id, 48);
@@ -1967,24 +2018,13 @@ mod tests {
 
         let mut writer = PacketWriter::clear();
         encrypted
-            .data_with_writer(
-                &mut writer,
-                channel_id,
-                Bytes::from(vec![0x5a; 256 * 1024]),
-                false,
-            )
+            .data_with_writer(&mut writer, channel_id, vec![0x5a; 256 * 1024], false)
             .unwrap();
 
-        assert!(writer.buffer().buffer.is_empty());
-        let packet_types = packet_types(&encrypted.write);
-        assert_eq!(packet_types.first(), Some(&msg::REQUEST_SUCCESS));
-        assert_eq!(packet_types.len(), 9);
-        assert!(
-            packet_types
-                .iter()
-                .skip(1)
-                .all(|&msg_type| msg_type == msg::CHANNEL_DATA)
-        );
+        assert!(encrypted.write.is_empty());
+        let mut expected = vec![msg::REQUEST_SUCCESS];
+        expected.extend([msg::CHANNEL_DATA; 8]);
+        assert_eq!(clear_packet_types(&writer.buffer().buffer), expected);
         assert!(encrypted.channels[&channel_id].pending_data.is_empty());
         assert_eq!(encrypted.channels[&channel_id].recipient_window_size, 0);
     }
