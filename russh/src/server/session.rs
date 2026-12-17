@@ -857,7 +857,7 @@ impl Session {
 
     pub(crate) async fn run<H, R>(
         mut self,
-        mut stream: SshRead<R>,
+        stream: SshRead<R>,
         mut handler: H,
     ) -> Result<(), H::Error>
     where
@@ -865,8 +865,6 @@ impl Session {
         R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.flush()?;
-
-        map_err!(self.common.packet_writer.flush_into(&mut stream).await)?;
 
         let (stream_read, mut stream_write) = stream.split();
         let mut buffer = SSHBuffer::new();
@@ -885,6 +883,9 @@ impl Session {
         let inactivity_timer =
             future_or_pending(self.common.config.inactivity_timeout, tokio::time::sleep);
         pin!(inactivity_timer);
+
+        self.write_output(&mut stream_write, inactivity_timer.as_mut())
+            .await?;
 
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
@@ -966,12 +967,8 @@ impl Session {
                                     "",
                                 )?;
                                 self.flush()?;
-                                crate::flush_or_timeout(
-                                    &mut self.common.packet_writer,
-                                    &mut stream_write,
-                                    inactivity_timer.as_mut(),
-                                )
-                                .await?;
+                                self.write_output(&mut stream_write, inactivity_timer.as_mut())
+                                    .await?;
                                 return Err(Error::PaddingLength(padding).into());
                             }
                             Err(e) => return Err(e.into())
@@ -1266,8 +1263,8 @@ impl Session {
         })
     }
 
-    /// Write what is held to the peer, for as long as the inactivity timer
-    /// and a disconnect asked for meanwhile allow.
+    /// Write what is held to the peer, for as long as the inactivity timer,
+    /// [`Config::rekey_timeout`] and a disconnect asked for meanwhile allow.
     async fn write_output<W: AsyncWrite + Unpin>(
         &mut self,
         stream: &mut W,
@@ -1276,6 +1273,8 @@ impl Session {
         if self.common.packet_writer.buffered() == 0 {
             return Ok(());
         }
+        let rekey_timeout = future_or_pending(self.rekey_deadline(), tokio::time::sleep_until);
+        pin!(rekey_timeout);
         let written =
             crate::flush_or_timeout(&mut self.common.packet_writer, stream, inactivity_timer);
         pin!(written);
@@ -1289,6 +1288,10 @@ impl Session {
                 r = &mut written => return r,
                 Some(message) = self.disconnect_receiver.recv(), if self.leaving.is_none() => {
                     self.leaving = Some(Leaving::new(message, &self.receiver));
+                }
+                () = &mut rekey_timeout => {
+                    debug!("the client does not read during a key exchange");
+                    return Err(Error::ConnectionTimeout);
                 }
                 () = leave_timer => {
                     debug!("the peer does not read, ending without a disconnect message");
@@ -2845,6 +2848,29 @@ pub(crate) mod tests {
             })
         });
         futures::future::join_all(ends).await;
+    }
+
+    /// A client that takes nothing more of what the server writes does not
+    /// outlast [`Config::rekey_timeout`] either.
+    #[tokio::test]
+    async fn a_key_exchange_whose_output_is_not_read_ends_in_time() {
+        for before_the_loop in [true, false] {
+            let mut session = authenticated_session();
+            allow_rekey(&mut session, crate::Limits::default());
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            config.rekey_timeout = Some(Duration::from_millis(200));
+            if before_the_loop {
+                session.begin_rekey().unwrap();
+            } else {
+                config.limits.rekey_time_limit = Duration::from_millis(50);
+            }
+            // Less than a KEXINIT.
+            let (_peer, stream) = tokio::io::duplex(64);
+            let event_loop = session.run(SshRead::new(stream), TestHandler);
+            let ended = tokio::time::timeout(Duration::from_secs(5), event_loop).await;
+            let ended = ended.expect("still connected");
+            assert!(matches!(ended, Err(crate::Error::ConnectionTimeout)), "{ended:?}");
+        }
     }
 
     // manual receive window (Config::manual_window): the rekey bound
