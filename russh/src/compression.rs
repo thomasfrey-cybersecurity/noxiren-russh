@@ -348,6 +348,12 @@ impl Compress {
         input_len.saturating_add(10)
     }
 
+    /// What does not fit the first bound grows by an eighth at most, and by
+    /// a few bytes for the end of each packet.
+    fn zlib_output_growth(input_len: usize) -> usize {
+        input_len / 8 + 64
+    }
+
     pub fn compress<'a>(
         &mut self,
         input: &'a [u8],
@@ -390,11 +396,11 @@ impl Compress {
                     let output_full = start_len + (z.total_out() as usize - n_out) == output.len();
                     match c {
                         flate2::Status::BufError => {
-                            let growth = output.len().saturating_sub(start_len).max(1);
+                            let growth = Self::zlib_output_growth(input.len());
                             output.resize(output.len() + growth, 0);
                         }
                         _ if output_full => {
-                            let growth = output.len().saturating_sub(start_len).max(1);
+                            let growth = Self::zlib_output_growth(input.len());
                             output.resize(output.len() + growth, 0);
                         }
                         _ => break,
@@ -424,7 +430,14 @@ impl Decompress {
                 let max_output_len = MAXIMUM_DECOMPRESSED_PACKET_LEN
                     .checked_add(1)
                     .ok_or(crate::Error::PacketSize(usize::MAX))?;
-                output.resize(input.len().clamp(1, max_output_len), 0);
+                // A large one gets all it may need at once: to grow, it would
+                // be there twice.
+                let first_len = match input.len() {
+                    len if len > crate::sshbuffer::KEPT => max_output_len,
+                    len => len.max(1),
+                };
+                output.reserve_exact(first_len);
+                output.resize(first_len, 0);
                 let flush = flate2::FlushDecompress::None;
                 loop {
                     let n_in_ = z.total_in() as usize - n_in;
@@ -455,6 +468,7 @@ impl Decompress {
                                     .checked_mul(2)
                                     .map(|len| len.min(max_output_len))
                                     .ok_or(crate::Error::PacketSize(usize::MAX))?;
+                                output.reserve_exact(next_len - output.len());
                                 output.resize(next_len, 0);
                             }
                         }
