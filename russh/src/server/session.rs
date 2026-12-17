@@ -836,6 +836,10 @@ impl Session {
                     enc.push_output(id, ext, data, Some(room));
                 }
             }
+            Msg::Output { id, room: None, .. } if self.common.config.openssh_connection => {
+                // A channel that has the number now got it later.
+                debug!("output for {id:?}, which there was not");
+            }
             Msg::Output { id, ext: None, data, room: None } => {
                 self.data(id, data)?;
             }
@@ -1594,18 +1598,13 @@ impl Session {
 
     fn finalize_channel_open_reply(
         &mut self,
-        mut pending: PendingChannelOpen,
+        pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
         self.reserved_channels.remove(&pending.sender_channel);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
-                    if self.common.config.openssh_connection {
-                        self.sender
-                            .rooms
-                            .give(pending.sender_channel, &mut pending.channel_params);
-                    }
                     push_packet!(enc.write, {
                         msg::CHANNEL_OPEN_CONFIRMATION.encode(&mut enc.write)?;
                         pending.recipient_channel.encode(&mut enc.write)?;

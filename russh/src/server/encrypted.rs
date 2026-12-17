@@ -4872,7 +4872,7 @@ impl Session {
         } else {
             unreachable!()
         };
-        let channel_params = ChannelParams {
+        let mut channel_params = ChannelParams {
             recipient_channel: msg.recipient_channel,
 
             // "sender" is the local end, i.e. we're the sender, the remote is the recipient.
@@ -4896,6 +4896,11 @@ impl Session {
             peer_eof_received: false,
             output: None,
         };
+
+        if openssh {
+            // Before the handler, which may write as soon as it accepts.
+            self.sender.rooms.give(sender_channel, &mut channel_params);
+        }
 
         let (channel, channel_ref) = Channel::new(
             sender_channel,

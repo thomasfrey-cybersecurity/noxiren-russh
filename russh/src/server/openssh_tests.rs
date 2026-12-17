@@ -825,6 +825,56 @@ async fn a_stream_is_asked_before_each_message() {
     raw.silent().await;
 }
 
+/// Output is for the channel that has its number when it is written: the one
+/// just accepted, also where the server has not seen yet that it was, and
+/// not the one that comes after.
+#[tokio::test]
+async fn output_is_for_the_channel_of_its_time() {
+    struct Accepting;
+
+    impl Handler for Accepting {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let handle = session.handle();
+            let written = handle.data(channel.id(), "early").await;
+            written.map_err(|_| crate::Error::SendError)
+        }
+    }
+
+    let mut session = authenticated_session();
+    Arc::get_mut(&mut session.common.config).unwrap().openssh_connection = true;
+    let handle = session.handle();
+    handle.data(ChannelId(0), "before").await.unwrap();
+    handle.extended_data(ChannelId(0), 1, "before").await.unwrap();
+
+    let mut open = vec![OPEN];
+    encode_string(&mut open, b"session");
+    for number in [7, 1 << 21, 32768] {
+        push_u32(&mut open, number);
+    }
+    let mut packet = IncomingSshPacket {
+        buffer: open,
+        seqn: Wrapping(1),
+    };
+    reply(&mut session, &mut Accepting, &mut packet).await.unwrap();
+    let waits = |session: &Session| {
+        let enc = session.common.encrypted.as_ref().unwrap();
+        enc.channels[&ChannelId(0)].has_pending_data()
+    };
+    for early in [false, false, true] {
+        let message = session.receiver.try_recv().unwrap();
+        session.dispatch_msg(message).unwrap();
+        assert_eq!(waits(&session), early);
+    }
+}
+
 /// What is written at once waits for room like what is written bit by bit.
 #[tokio::test]
 async fn a_large_write_waits_for_its_room() {
