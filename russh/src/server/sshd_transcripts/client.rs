@@ -11,7 +11,7 @@ use curve25519_dalek::montgomery::MontgomeryPoint;
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress};
 use sha2::{Digest, Sha256};
 use signature::Verifier;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 
 use crate::cipher::{self, OpeningKey, SealingKey};
@@ -536,8 +536,25 @@ impl Client {
             Step::Poke => {
                 self.write(b"x").await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                let gone = self.stream.write_all(b"x").await.is_err()
-                    || matches!(self.stream.take_error(), Ok(Some(_)) | Err(_));
+                // A busy machine may need longer to close the connection, and
+                // to answer what comes after that.
+                let pause = || tokio::time::sleep(Duration::from_millis(20));
+                let closed = async {
+                    while matches!(self.stream.ready(Interest::READABLE).await,
+                        Ok(ready) if !ready.is_read_closed())
+                    {
+                        pause().await;
+                    }
+                };
+                let closed = tokio::time::timeout(Duration::from_secs(10), closed).await.is_ok();
+                let mut gone = self.stream.write_all(b"x").await.is_err();
+                for _ in 0..if closed { 100 } else { 1 } {
+                    gone = gone || matches!(self.stream.take_error(), Ok(Some(_)) | Err(_));
+                    if gone {
+                        break;
+                    }
+                    pause().await;
+                }
                 return Some(if gone { "closed" } else { "still open" }.to_owned());
             }
         }

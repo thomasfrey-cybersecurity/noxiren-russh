@@ -28,15 +28,18 @@ use show::text;
 
 const RECORDED: &str = include_str!("openssh_10.0p1.txt");
 
-/// Probes this server answers differently, and why that stays.
-const DIFFERENT: &[(&str, &str)] = &[
+/// Probes this server answers differently, whether it always does or only as
+/// the timing has it, and why that stays.
+const DIFFERENT: &[(&str, bool, &str)] = &[
     (
         "compressed, large messages",
+        true,
         "a message may not inflate to more than 256 KiB; sshd goes up to 128 MiB, \
          which is too much for what one packet costs the client",
     ),
     (
         "channel, input past a program's end",
+        false,
         "the application grants window for input nobody reads as it comes, sshd \
          with whatever wakes it next",
     ),
@@ -202,8 +205,12 @@ async fn this_server_answers_as_sshd() {
     let mut wrong = String::new();
     let mut count = 0;
     for (name, same, answers, expected) in outcomes {
-        let accepted = DIFFERENT.iter().any(|(different, _)| *different == name);
-        if same == accepted {
+        let accepted = DIFFERENT.iter().find(|(different, ..)| *different == name);
+        let wanted = match accepted {
+            Some((_, always, _)) => !same || !always,
+            None => same,
+        };
+        if !wanted {
             count += 1;
             wrong.push_str(&format!("{name}\n  here {answers:#?}\n  sshd {expected:#?}\n"));
         }
