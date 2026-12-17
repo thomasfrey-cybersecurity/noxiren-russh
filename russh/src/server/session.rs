@@ -1348,6 +1348,9 @@ impl Session {
             return Ok(());
         }
         let mut wants_rekey = self.flush_packets(is_rekeying)?;
+        if !is_rekeying {
+            self.start_delayed_compression();
+        }
         if self.common.config.openssh_connection && !is_rekeying && !self.common.disconnected {
             // USERAUTH_SUCCESS is out. sshd compresses from here on and
             // announces its host keys without waiting for the client.
@@ -1384,19 +1387,28 @@ impl Session {
     /// it, the KEXINIT of a re-exchange included, is compressed as
     /// negotiated, and the host keys are announced.
     pub(crate) fn finish_authentication(&mut self) -> Result<(), Error> {
+        self.start_delayed_compression();
         let Some(ref mut enc) = self.common.encrypted else {
             return Ok(());
         };
         if !matches!(enc.state, EncryptedState::InitCompression) {
             return Ok(());
         }
-        if enc.server_compression.is_deferred() {
-            self.common
-                .packet_writer
-                .start_compression(&enc.server_compression);
-        }
         enc.state = EncryptedState::Authenticated;
         self.announce_host_keys()
+    }
+
+    /// Compress what follows USERAUTH_SUCCESS, which is flushed, if a method
+    /// was negotiated that waits for it.
+    fn start_delayed_compression(&mut self) {
+        let writer = &mut self.common.packet_writer;
+        if let Some(enc) = &self.common.encrypted
+            && matches!(enc.state, EncryptedState::InitCompression)
+            && enc.server_compression.is_deferred()
+            && matches!(writer.compress, crate::compression::Compress::None)
+        {
+            writer.start_compression(&enc.server_compression);
+        }
     }
 
     /// `InitCompression` counts: USERAUTH_SUCCESS is flushed in that state and
@@ -2623,6 +2635,33 @@ pub(crate) mod tests {
             let name = &b"hostkeys-00@openssh.com"[..];
             let times = write.windows(name.len()).filter(|at| *at == name).count();
             assert_eq!(times, usize::from(announced));
+        }
+    }
+
+    /// What follows USERAUTH_SUCCESS is compressed, also before the client
+    /// sends anything more.
+    #[cfg(feature = "flate2")]
+    #[tokio::test]
+    async fn output_right_after_the_authentication_is_compressed() {
+        for openssh in [true, false] {
+            let mut session = authenticated_session();
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            config.openssh_connection = openssh;
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.state = EncryptedState::WaitingAuthRequest(AuthRequest::server(
+                MethodSet::server_supported(),
+                0,
+            ));
+            enc.server_compression = Compression::ZlibOpenSSH;
+            let request = none_auth_request("user");
+            session.process_packet(&mut AcceptNoneHandler, &request).await.unwrap();
+            session.flush().unwrap();
+            let success = std::mem::take(&mut session.common.packet_writer.buffer().buffer);
+            assert_eq!(success[5], msg::USERAUTH_SUCCESS);
+            session.debug(false, "x", "").unwrap();
+            session.flush().unwrap();
+            // The first packet is the start of a zlib stream.
+            assert_eq!(session.common.packet_writer.buffer().buffer[5], 0x78);
         }
     }
 
