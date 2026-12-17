@@ -68,7 +68,11 @@ impl Session {
             return self.refuse_connection(handler, text).await.map(|()| false);
         }
         if message == msg::NEWKEYS && self.common.strict_kex {
-            // Whatever becomes of it, the client's numbers start anew.
+            // Outside an exchange, too, the number received starts anew while
+            // the key stays. That is what sshd does (`ssh_packet_read_poll2`),
+            // and what was recorded of it ("order, after the login: NEWKEYS"
+            // and the like): where the client counts on, its next packet
+            // fails. Only who has the key can send this message.
             pkt.seqn = Wrapping(0);
         }
         // Before the login the table has the messages of the authentication
