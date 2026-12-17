@@ -1283,7 +1283,7 @@ pub enum EncryptedState {
 }
 
 impl EncryptedState {
-    fn authenticated(&self) -> bool {
+    pub(crate) fn authenticated(&self) -> bool {
         matches!(
             self,
             EncryptedState::InitCompression | EncryptedState::Authenticated

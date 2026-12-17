@@ -455,7 +455,8 @@ pub trait Handler: Sized {
     type Error: From<crate::Error> + Send;
 
     /// Called with each `SSH_MSG_KEXINIT` the client sends, the first one
-    /// and those of a re-key, before the algorithms are negotiated, so it
+    /// and those of a re-key, which starts only after the authentication,
+    /// before the algorithms are negotiated, so it
     /// is called also when the client and the server have no algorithm in
     /// common. `payload` is the whole message as received, starting with
     /// its message number (20): the cookie, the ten name-lists,
@@ -1740,7 +1741,10 @@ pub(crate) async fn reply<H: Handler + Send>(
         }
     }
 
-    if pkt.buffer.first() == Some(&msg::KEXINIT) && session.kex == SessionKexState::Idle {
+    // Before the login it is an unexpected message, as for OpenSSH.
+    let encrypted = session.common.encrypted.as_ref();
+    let rekeys = encrypted.is_none_or(|enc| enc.state.authenticated());
+    if pkt.buffer.first() == Some(&msg::KEXINIT) && session.kex == SessionKexState::Idle && rekeys {
         // Not currently in a rekey but received KEXINIT
         info!("Client has initiated re-key");
         session.begin_rekey()?;
