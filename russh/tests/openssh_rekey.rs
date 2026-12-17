@@ -196,9 +196,10 @@ async fn the_ssh_of_the_system_changes_keys_with_our_server() {
     let sent = data();
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     for suite in suites() {
-        for theirs in [true, false] {
-            let name = suite.name();
+        for (theirs, openssh) in [(true, true), (true, false), (false, true), (false, false)] {
+            let name = format!("{}, openssh_connection {openssh}", suite.name());
             let mut config = server::Config {
+                openssh_connection: openssh,
                 keys: vec![key.clone()],
                 preferred: suite.preferred(),
                 ..Default::default()
