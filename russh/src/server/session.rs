@@ -34,6 +34,7 @@ pub struct Session {
     pub(crate) pending_limit: u64,
     /// When the current or last key re-exchange started.
     pub(crate) rekey_started: Option<tokio::time::Instant>,
+    pub(crate) host_key_proofs: super::encrypted::HostKeyProofs,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     /// Numbers of the channels the client opened and the handler has not
     /// answered yet ([`Config::openssh_connection`]).
@@ -2189,6 +2190,7 @@ mod tests {
             reserved_channels: Default::default(),
             pending_limit: 0,
             rekey_started: None,
+            host_key_proofs: Default::default(),
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,

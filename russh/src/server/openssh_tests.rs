@@ -154,10 +154,11 @@ impl Handler for Probe {
 
     async fn host_keys_prove(
         &mut self,
-        count: usize,
+        proofs: &[HostKeyProof<'_>],
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        self.record(format!("prove {count}"));
+        let signs = proofs.iter().filter(|proof| proof.signs).count();
+        self.record(format!("prove {} {signs}", proofs.len()));
         Ok(self.prove)
     }
 
@@ -911,7 +912,7 @@ async fn proving_host_keys_is_the_handlers_to_allow() {
     prove.push(1);
     raw.send(&prove).await;
     assert_eq!(raw.recv().await, vec![REQUEST_FAILURE]);
-    raw.saw("prove 0").await;
+    raw.saw("prove 0 0").await;
 }
 
 /// A proof nobody asked to see is not computed, and nothing is answered:
@@ -923,7 +924,7 @@ async fn no_proof_is_made_without_a_reply() {
     encode_string(&mut prove, b"hostkeys-prove-00@openssh.com");
     prove.push(0);
     raw.send(&prove).await;
-    raw.saw("prove 0").await;
+    raw.saw("prove 0 0").await;
     assert_eq!(raw.open(0).await, 0);
 }
 

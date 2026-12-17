@@ -360,6 +360,17 @@ pub struct VerifiedPublicKey<'a> {
     pub algorithm: &'a ssh_key::Algorithm,
 }
 
+/// A proof of a host key a client asked for ([`Handler::host_keys_prove`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HostKeyProof<'a> {
+    /// The key to prove.
+    pub key: &'a ssh_key::PublicKey,
+    /// Whether the proof takes a signature. False where the proof was made
+    /// before on this connection or is named before in the same request, and
+    /// where the client wants no reply.
+    pub signs: bool,
+}
+
 /// Server handler. Each client will have their own handler.
 ///
 /// Note: this is an async trait. The trait functions return `impl Future`,
@@ -1117,19 +1128,20 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
-    /// Called when the client asks the server to prove the possession of
-    /// `count` host keys (`hostkeys-prove-00@openssh.com`), all of them the
-    /// server's, with one signature each. The client may name a key any
-    /// number of times: return false to refuse the work. By default a
-    /// request for more proofs than the server has keys is refused, so that
-    /// one request cannot ask for a signature per key named again.
+    /// Called when the client asks the server to prove the possession of host
+    /// keys (`hostkeys-prove-00@openssh.com`), all of them the server's, with
+    /// one proof each and in the order of `proofs`. The client may ask again
+    /// and name a key any number of times: return false to refuse the work.
+    /// The signature of an Ed25519 or RSA key is made once for a connection
+    /// and repeated; [`HostKeyProof::signs`] tells which proofs cost one. By
+    /// default a request for more proofs than the server has keys is refused.
     #[allow(unused_variables)]
     fn host_keys_prove(
         &mut self,
-        count: usize,
+        proofs: &[HostKeyProof<'_>],
         session: &mut Session,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        let allowed = count <= session.common.config.keys.len();
+        let allowed = proofs.len() <= session.common.config.keys.len();
         async move { Ok(allowed) }
     }
 
@@ -1465,6 +1477,7 @@ where
         reserved_channels: Default::default(),
         pending_limit: 0,
         rekey_started: None,
+        host_key_proofs: Default::default(),
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,

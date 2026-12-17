@@ -109,45 +109,60 @@ fn decode_terminal_modes_strict(mut encoded: &[u8]) -> Result<Vec<(Pty, u32)>, c
     Ok(modes)
 }
 
-/// The server's keys a `hostkeys-prove-00@openssh.com` request names.
-fn hostkeys_requested<'a>(
-    keys: &'a [PrivateKey],
+/// The server's keys a `hostkeys-prove-00@openssh.com` request names, as
+/// their places in `keys`.
+fn hostkeys_requested(
+    keys: &[PrivateKey],
     r: &mut Decoder<impl Reader>,
-) -> Result<Vec<(&'a PrivateKey, Bytes)>, crate::Error> {
+) -> Result<Vec<usize>, crate::Error> {
     let mut requested = Vec::new();
     while !r.is_finished() {
         let blob = Bytes::decode(r)?;
         let wanted = parse_public_key(&blob)?;
         let key = keys
             .iter()
-            .find(|key| key.public_key().key_data() == wanted.key_data())
+            .position(|key| key.public_key().key_data() == wanted.key_data())
             .ok_or(crate::Error::UnknownKey)?;
-        requested.push((key, blob));
+        requested.push(key);
     }
     Ok(requested)
 }
 
-fn hostkeys_proof(
-    requested: &[(&PrivateKey, Bytes)],
-    session_id: &[u8],
-    kex_host_key_algorithm: &Algorithm,
-) -> Result<Vec<u8>, crate::Error> {
-    let rsa_hash = match kex_host_key_algorithm {
+/// The proofs of host keys made on a connection whose signature would come
+/// out the same again (Ed25519, RSA), by the key's place in [`Config::keys`]
+/// and the hash of an RSA signature. What is signed does not change while the
+/// connection lasts.
+pub(crate) type HostKeyProofs = std::collections::HashMap<(usize, Option<HashAlg>), Vec<u8>>;
+
+/// Whether two signatures of `key` over the same data are the same.
+fn signs_alike(key: &PrivateKey) -> bool {
+    matches!(key.algorithm(), Algorithm::Ed25519 | Algorithm::Rsa { .. })
+}
+
+/// The hash an RSA host key signs its proof with.
+fn proof_hash(kex_host_key_algorithm: &Algorithm) -> Option<HashAlg> {
+    match kex_host_key_algorithm {
         Algorithm::Rsa { hash } => *hash,
         _ => Some(HashAlg::Sha512),
-    };
-    let mut proof = Vec::new();
-    for (key, blob) in requested {
-        let mut signed = CryptoVec::new();
-        "hostkeys-prove-00@openssh.com".encode(&mut signed)?;
-        session_id.encode(&mut signed)?;
-        blob.encode(&mut signed)?;
-        sign_with_hash_alg(
-            &PrivateKeyWithHashAlg::new(Arc::new((*key).clone()), rsa_hash),
-            &signed,
-        )?
-        .encode(&mut proof)?;
     }
+}
+
+/// The signature that proves `key`, over the key as this side encodes it.
+fn hostkey_proof(
+    key: &PrivateKey,
+    session_id: &[u8],
+    rsa_hash: Option<HashAlg>,
+) -> Result<Vec<u8>, crate::Error> {
+    let mut signed = CryptoVec::new();
+    "hostkeys-prove-00@openssh.com".encode(&mut signed)?;
+    session_id.encode(&mut signed)?;
+    key.public_key().to_bytes()?.encode(&mut signed)?;
+    let mut proof = Vec::new();
+    sign_with_hash_alg(
+        &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), rsa_hash),
+        &signed,
+    )?
+    .encode(&mut proof)?;
     Ok(proof)
 }
 
@@ -2565,9 +2580,104 @@ mod tests {
         Arc::get_mut(&mut session.common.config).unwrap().keys =
             vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
         let mut handler = Defaults;
-        assert!(handler.host_keys_prove(0, &mut session).await.unwrap());
-        assert!(handler.host_keys_prove(1, &mut session).await.unwrap());
-        assert!(!handler.host_keys_prove(2, &mut session).await.unwrap());
+        let key = session.common.config.keys[0].public_key().clone();
+        let proof = HostKeyProof {
+            key: &key,
+            signs: false,
+        };
+        assert!(handler.host_keys_prove(&[], &mut session).await.unwrap());
+        assert!(handler.host_keys_prove(&[proof], &mut session).await.unwrap());
+        assert!(
+            !handler
+                .host_keys_prove(&[proof, proof], &mut session)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Names every key it is asked about.
+    #[derive(Default)]
+    struct Prover(Vec<(Algorithm, bool)>);
+
+    impl Handler for Prover {
+        type Error = crate::Error;
+
+        async fn host_keys_prove(
+            &mut self,
+            proofs: &[HostKeyProof<'_>],
+            _session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            self.0
+                .extend(proofs.iter().map(|proof| (proof.key.algorithm(), proof.signs)));
+            Ok(true)
+        }
+    }
+
+    fn prove_request(keys: &[&PrivateKey]) -> Vec<u8> {
+        let mut request = vec![msg::GLOBAL_REQUEST];
+        "hostkeys-prove-00@openssh.com".encode(&mut request).unwrap();
+        request.push(1);
+        for key in keys {
+            key.public_key()
+                .to_bytes()
+                .unwrap()
+                .encode(&mut request)
+                .unwrap();
+        }
+        request
+    }
+
+    /// The proofs of a key whose signatures do not vary are computed once
+    /// for the connection, however often the client names the key, and the
+    /// handler learns which signatures a request costs.
+    #[tokio::test]
+    async fn a_host_key_is_proven_with_one_signature() {
+        let ed25519 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let mut session = test_auth_session();
+        Arc::get_mut(&mut session.common.config).unwrap().keys = vec![ed25519.clone()];
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let mut handler = Prover::default();
+        let mut replies = Vec::new();
+        for keys in [&[&ed25519, &ed25519][..], &[&ed25519]] {
+            session
+                .process_packet(&mut handler, &prove_request(keys))
+                .await
+                .unwrap();
+            let enc = session.common.encrypted.as_mut().unwrap();
+            replies.push(std::mem::take(&mut enc.write));
+        }
+        assert_eq!(
+            handler.0,
+            [true, false, false].map(|signs| (Algorithm::Ed25519, signs))
+        );
+
+        // The signature is over the key as the server encodes it.
+        let mut signed = Vec::new();
+        "hostkeys-prove-00@openssh.com".encode(&mut signed).unwrap();
+        let session_id = session.common.encrypted.as_ref().unwrap().session_id.clone();
+        session_id.as_ref().encode(&mut signed).unwrap();
+        let blob = ed25519.public_key().to_bytes().unwrap();
+        blob.encode(&mut signed).unwrap();
+        let proof = &replies[1][5..];
+        assert_eq!(replies[0][5..], [proof, proof].concat());
+        let signature = Vec::<u8>::decode(&mut Decoder::new(proof).unwrap()).unwrap();
+        signature::Verifier::verify(
+            ed25519.public_key().key_data(),
+            &signed,
+            &ssh_key::Signature::try_from(signature.as_slice()).unwrap(),
+        )
+        .unwrap();
+
+        // What was signed once is not signed again.
+        for proof in session.host_key_proofs.values_mut() {
+            proof.fill(7);
+        }
+        session
+            .process_packet(&mut handler, &prove_request(&[&ed25519]))
+            .await
+            .unwrap();
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert!(enc.write[5..].iter().all(|byte| *byte == 7));
     }
 
     fn test_auth_session() -> Session {
@@ -2621,6 +2731,7 @@ mod tests {
             reserved_channels: Default::default(),
             pending_limit: 0,
             rekey_started: None,
+            host_key_proofs: Default::default(),
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -4022,15 +4133,7 @@ impl Session {
                     "hostkeys-prove-00@openssh.com" => {
                         let config = self.common.config.clone();
                         let requested = match hostkeys_requested(&config.keys, r) {
-                            Ok(requested)
-                                if handler.host_keys_prove(requested.len(), self).await? =>
-                            {
-                                requested
-                            }
-                            Ok(_) => {
-                                self.request_failure();
-                                return Ok(());
-                            }
+                            Ok(requested) => requested,
                             Err(e) => {
                                 debug!("refusing hostkeys-prove-00@openssh.com: {e:?}");
                                 self.request_failure();
@@ -4039,27 +4142,51 @@ impl Session {
                         };
                         // Without a reply nobody sees a proof: none is
                         // computed.
-                        if !self.common.wants_reply {
+                        let replies = self.common.wants_reply;
+                        let hash = match self.common.encrypted {
+                            Some(ref enc) => proof_hash(&enc.host_key_algorithm),
+                            None => return Ok(()),
+                        };
+                        let mut made: std::collections::HashSet<usize> = self
+                            .host_key_proofs
+                            .keys()
+                            .filter(|(_, of)| *of == hash)
+                            .map(|(index, _)| *index)
+                            .collect();
+                        let mut proofs: Vec<HostKeyProof<'_>> = Vec::new();
+                        for index in &requested {
+                            let Some(key) = config.keys.get(*index) else {
+                                continue;
+                            };
+                            let signs = replies && !made.contains(index);
+                            if signs_alike(key) {
+                                made.insert(*index);
+                            }
+                            proofs.push(HostKeyProof {
+                                key: key.public_key(),
+                                signs,
+                            });
+                        }
+                        if !handler.host_keys_prove(&proofs, self).await? {
+                            self.request_failure();
                             return Ok(());
                         }
-                        if let Some(ref mut enc) = self.common.encrypted {
-                            match hostkeys_proof(
-                                &requested,
-                                &enc.session_id,
-                                &enc.host_key_algorithm,
-                            ) {
-                                Ok(proof) if self.common.wants_reply => {
+                        if !replies {
+                            return Ok(());
+                        }
+                        match self.prove_host_keys(&config.keys, &requested, hash) {
+                            Ok(proof) => {
+                                if let Some(ref mut enc) = self.common.encrypted {
                                     self.common.wants_reply = false;
                                     push_packet!(enc.write, {
                                         enc.write.push(msg::REQUEST_SUCCESS);
                                         enc.write.extend_from_slice(&proof);
                                     })
                                 }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    warn!("refusing hostkeys-prove-00@openssh.com: {e:?}");
-                                    self.request_failure();
-                                }
+                            }
+                            Err(e) => {
+                                warn!("refusing hostkeys-prove-00@openssh.com: {e:?}");
+                                self.request_failure();
                             }
                         }
                         Ok(())
@@ -4197,6 +4324,32 @@ impl Session {
                 Ok(())
             }
         }
+    }
+
+    /// The proofs of the host keys at the places `requested`.
+    fn prove_host_keys(
+        &mut self,
+        keys: &[PrivateKey],
+        requested: &[usize],
+        rsa_hash: Option<HashAlg>,
+    ) -> Result<Vec<u8>, crate::Error> {
+        let mut reply = Vec::new();
+        let Some(ref enc) = self.common.encrypted else {
+            return Ok(reply);
+        };
+        for index in requested {
+            if let Some(proof) = self.host_key_proofs.get(&(*index, rsa_hash)) {
+                reply.extend_from_slice(proof);
+                continue;
+            }
+            let key = keys.get(*index).ok_or(crate::Error::UnknownKey)?;
+            let proof = hostkey_proof(key, &enc.session_id, rsa_hash)?;
+            reply.extend_from_slice(&proof);
+            if signs_alike(key) {
+                self.host_key_proofs.insert((*index, rsa_hash), proof);
+            }
+        }
+        Ok(reply)
     }
 
     async fn server_handle_channel_open<H: Handler + Send, R: Reader>(
