@@ -361,3 +361,31 @@ impl ChannelParams {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel's number is used again: what was written for the channel
+    /// before does not reach the next one, and its room is given back.
+    #[test]
+    fn output_for_a_channel_before_is_dropped() {
+        let (before, mut now) = (Output::new(), Output::new());
+        let room = |output: &Output| {
+            output.room.try_acquire().unwrap().forget();
+            Some(Room {
+                of: output.room.clone(),
+                bytes: 1,
+            })
+        };
+        now.push(None, Bytes::from_static(b"x"), room(&before));
+        assert!(now.is_empty());
+        assert_eq!(before.room.available_permits(), ROOM);
+
+        now.push(None, Bytes::from_static(b"x"), room(&now));
+        assert!(!now.is_empty());
+        assert_eq!(now.room.available_permits(), ROOM - 1);
+        now.streams[0].sent(1);
+        assert_eq!(now.room.available_permits(), ROOM);
+    }
+}

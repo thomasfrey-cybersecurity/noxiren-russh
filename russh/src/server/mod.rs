@@ -183,7 +183,7 @@ pub struct Config {
     ///   grants until [`Handler::channel_close`], since the number is used
     ///   again. One that was written to through a [`Handle`] is closed
     ///   through the same handle: a message still in its queue would go to
-    ///   the next channel with the number;
+    ///   the next channel with the number, unless it is data;
     /// - output waits in its channel until everything the client sent before
     ///   was handled, and goes out in the packets of sshd: what gathered is
     ///   joined, standard output goes before standard error, and the end of
