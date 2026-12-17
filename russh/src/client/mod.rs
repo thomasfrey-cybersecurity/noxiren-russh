@@ -1331,7 +1331,9 @@ impl Session {
             && !matches!(enc.decompress, crate::compression::Decompress::None)
         {
             let mut decomp = Vec::new();
-            packet = enc.decompress.decompress(&packet, &mut decomp)?.into();
+            let len = enc.decompress.decompress(&packet, &mut decomp)?.len();
+            decomp.truncate(len);
+            packet = decomp;
         }
         Ok(IncomingSshPacket {
             buffer: packet,

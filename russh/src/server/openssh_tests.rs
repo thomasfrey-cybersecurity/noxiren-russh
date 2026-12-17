@@ -203,12 +203,14 @@ impl Handler for Probe {
 
 /// The server's end of a connection, which gives no more once `left` bytes
 /// were read.
-struct Gated {
-    socket: tokio::net::TcpStream,
+struct Gated<S> {
+    socket: S,
     left: Arc<AtomicUsize>,
+    /// The most the server had to write at once.
+    held: Arc<AtomicUsize>,
 }
 
-impl AsyncRead for Gated {
+impl<S: AsyncRead + Unpin> AsyncRead for Gated<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -226,12 +228,13 @@ impl AsyncRead for Gated {
     }
 }
 
-impl AsyncWrite for Gated {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Gated<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.held.fetch_max(data.len(), Ordering::SeqCst);
         Pin::new(&mut self.socket).poll_write(cx, data)
     }
 
@@ -295,7 +298,7 @@ impl Raw {
         let gate = left.clone();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let socket = Gated { socket, left: gate };
+            let socket = Gated { socket, left: gate, held: Default::default() };
             let running = run_stream(config, socket, probe).await.unwrap();
             let _ = running.await;
         });
@@ -756,6 +759,58 @@ async fn what_a_client_sends_at_once_is_answered_in_rounds() {
     for ping in &pings {
         assert_eq!(raw.recv().await[1..], ping[1..]);
     }
+}
+
+/// What is held is written before an answer that goes past the limit with it.
+#[cfg(feature = "flate2")]
+#[tokio::test]
+async fn a_large_ping_is_answered_apart_from_what_is_held() {
+    const LARGE: usize = 250_000;
+    let mut session = super::session::tests::authenticated_session();
+    let config = Arc::get_mut(&mut session.common.config).unwrap();
+    config.openssh_connection = true;
+    let enc = session.common.encrypted.as_mut().unwrap();
+    enc.output_limit = crate::session::MAX_HELD_OUTPUT;
+    enc.decompress = crate::compression::Decompress::None;
+    // All of it is there when the server starts.
+    let (mut peer, socket) = tokio::io::duplex(1 << 20);
+    for len in [40_000, 40_000, 40_000, LARGE] {
+        let mut ping = vec![msg::PING];
+        encode_string(&mut ping, &vec![b'x'; len]);
+        peer.write_all(&ssh_packet(&ping)).await.unwrap();
+    }
+    let held = Arc::new(AtomicUsize::new(0));
+    let socket = Gated {
+        socket,
+        left: Arc::new(AtomicUsize::new(usize::MAX)),
+        held: held.clone(),
+    };
+    tokio::spawn(session.run(SshRead::new(socket), TestEnd));
+    for _ in 0..4 {
+        assert_eq!(read_packet(&mut peer).await.unwrap()[0], msg::PONG);
+    }
+    let held = held.load(Ordering::SeqCst);
+    assert!((LARGE..LARGE + 100).contains(&held), "{held}");
+}
+
+/// The answer to a PING is held once, in no more memory than it needs.
+#[cfg(feature = "flate2")]
+#[tokio::test]
+async fn a_large_ping_is_answered_without_a_copy() {
+    const LARGE: usize = 250_000;
+    let mut session = super::session::tests::authenticated_session();
+    Arc::get_mut(&mut session.common.config).unwrap().openssh_connection = true;
+    let mut ping = vec![msg::PING];
+    encode_string(&mut ping, &vec![b'x'; LARGE]);
+    let mut packet = IncomingSshPacket {
+        buffer: ping,
+        seqn: Wrapping(1),
+    };
+    reply(&mut session, &mut TestEnd, &mut packet).await.unwrap();
+    assert_eq!(session.common.encrypted.as_ref().unwrap().write.capacity(), 0);
+    let output = &session.common.packet_writer.buffer().buffer;
+    assert!(output.len() > LARGE);
+    assert!(output.capacity() < LARGE + LARGE / 4 + 200, "{}", output.capacity());
 }
 
 /// A stream can make the client wait before each message, also where more of

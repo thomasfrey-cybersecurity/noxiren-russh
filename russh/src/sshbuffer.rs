@@ -570,6 +570,7 @@ impl PacketWriter {
     pub fn packet_raw(&mut self, buf: &[u8]) -> Result<(), Error> {
         if let Some(message_type) = buf.first() {
             debug!("> msg type {message_type:?}, len {}", buf.len());
+            self.grow(crate::session::sealed_at_most(buf.len()));
             if matches!(&self.compress, Compress::None) {
                 self.count_packet()?;
                 self.cipher.write(buf, &mut self.write_buffer);
@@ -622,7 +623,18 @@ impl PacketWriter {
         let additional = packet
             .saturating_mul(packet_count)
             .min(room.saturating_add(packet));
-        self.write_buffer.buffer.reserve(additional);
+        self.grow(additional);
+    }
+
+    /// Make room for `additional` bytes of output. Once the output is large it
+    /// grows by a quarter, not to twice its size.
+    pub(crate) fn grow(&mut self, additional: usize) {
+        let buffer = &mut self.write_buffer.buffer;
+        if buffer.len().saturating_add(additional) <= KEPT {
+            buffer.reserve(additional);
+        } else if buffer.capacity() - buffer.len() < additional {
+            buffer.reserve_exact(additional.saturating_add(buffer.capacity() / 4));
+        }
     }
 
     /// Sends and returns the packet contents for callers that need to retain

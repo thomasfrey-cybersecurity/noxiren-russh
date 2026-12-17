@@ -1376,7 +1376,7 @@ pub(crate) mod raw_no_crypto {
         packet
     }
 
-    pub(crate) async fn read_packet(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
+    pub(crate) async fn read_packet<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> io::Result<Vec<u8>> {
         let mut len_buf = [0; 4];
         stream.read_exact(&mut len_buf).await?;
         let packet_len = BigEndian::read_u32(&len_buf) as usize;

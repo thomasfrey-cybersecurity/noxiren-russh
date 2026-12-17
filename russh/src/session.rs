@@ -76,7 +76,7 @@ const MAX_HELD_REPLIES: usize = 256 * 1024;
 /// The most bytes a message of `len` bytes takes up on the wire, with any of
 /// the ciphers and compressions: the key it goes out with may not be known
 /// yet.
-fn sealed_at_most(len: usize) -> usize {
+pub(crate) fn sealed_at_most(len: usize) -> usize {
     // What deflate cannot compress grows by an eighth and a few bytes.
     let compressed = len.saturating_add(len / 8).saturating_add(16);
     // Both lengths, padding to a block of 16 bytes, a tag of SHA-512.
@@ -195,10 +195,16 @@ impl<C> CommonSession<C> {
     /// more from its channels.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn output_full(&self) -> bool {
+        self.output_full_with(0)
+    }
+
+    /// As [`Self::output_full`], with `more` bytes of output.
+    pub(crate) fn output_full_with(&self, more: usize) -> bool {
         self.encrypted.as_ref().is_some_and(|enc| {
             self.packet_writer
                 .buffered()
                 .saturating_add(enc.write.len() - enc.write_cursor)
+                .saturating_add(more)
                 >= enc.output_limit
         })
     }
@@ -1147,7 +1153,7 @@ impl Encrypted {
     /// key exchange: `write` holds connection layer messages.
     pub(crate) fn seal_waiting(&mut self, writer: &mut PacketWriter) -> Result<(), crate::Error> {
         if self.write_cursor < self.write.len() {
-            writer.buffer().buffer.reserve(self.waiting_sealed());
+            writer.grow(self.waiting_sealed());
         }
         while self.write_cursor < self.write.len() {
             // Read a single packet, encrypt and send it.

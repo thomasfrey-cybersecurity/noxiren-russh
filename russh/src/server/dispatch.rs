@@ -117,15 +117,22 @@ impl Session {
                 u32::decode(r)?;
             }
             msg::PING => {
-                let data = Bytes::decode(r)?;
+                // Not decoded into a copy: the answer may be as large as a
+                // packet can be.
+                let len = usize::decode(r)?;
+                let data = body.get(4..).and_then(|data| data.get(..len));
+                let data = data.ok_or(Error::Inconsistent)?;
                 if !self.kex.active()
                     && let Some(enc) = self.common.encrypted.as_mut()
                     && matches!(enc.state, EncryptedState::Authenticated)
                 {
-                    push_packet!(enc.write, {
-                        msg::PONG.encode(&mut enc.write)?;
-                        data.encode(&mut enc.write)?;
-                    });
+                    let writer = &mut self.common.packet_writer;
+                    enc.seal_waiting(writer)?;
+                    writer.reserve_cleartext_packet_output(1 + 4 + len, 1, usize::MAX);
+                    writer.write_packet(|packet| {
+                        packet.push(msg::PONG);
+                        Ok(data.encode(packet)?)
+                    })?;
                 }
             }
             _ => {

@@ -672,7 +672,9 @@ impl Session {
             && !matches!(enc.decompress, crate::compression::Decompress::None)
         {
             let mut decomp = Vec::new();
-            packet = enc.decompress.decompress(&packet, &mut decomp)?.into();
+            let len = enc.decompress.decompress(&packet, &mut decomp)?.len();
+            decomp.truncate(len);
+            packet = decomp;
         }
         Ok(IncomingSshPacket {
             buffer: packet,
@@ -977,6 +979,11 @@ impl Session {
                         round = round.saturating_add(pkt.buffer.len());
                         let goes_on = self.handles_in_rounds();
                         let global = pkt.buffer.first() == Some(&crate::msg::GLOBAL_REQUEST);
+                        // The answer may be as large as the message.
+                        if self.common.output_full_with(pkt.buffer.len()) {
+                            self.write_output(&mut stream_write, inactivity_timer.as_mut())
+                                .await?;
+                        }
 
                         match pkt.buffer.first() {
                             None if !self.common.config.openssh_connection => (),
