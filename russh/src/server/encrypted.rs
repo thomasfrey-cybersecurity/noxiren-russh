@@ -44,6 +44,16 @@ enum Screened {
     Refuse(String),
 }
 
+/// The string `r` reads next, as a part of `packet`, whose tail `r` reads.
+/// What a client sends before it is authenticated is held for as long as a
+/// refusal is delayed, so it is not copied.
+fn read_string<'a>(packet: &'a [u8], r: &mut Decoder<&[u8]>) -> Result<&'a [u8], crate::Error> {
+    let len = r.drain_prefixed()?;
+    let end = packet.len().checked_sub(r.remaining_len());
+    end.and_then(|end| packet.get(end.checked_sub(len)?..end))
+        .ok_or(crate::Error::Inconsistent)
+}
+
 /// Split a big-endian `u32` off `body`.
 fn split_u32(body: &[u8]) -> Option<(u32, &[u8])> {
     let (number, rest) = body.split_first_chunk::<4>()?;
@@ -273,6 +283,13 @@ impl Session {
                 Ok(())
             }
             (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, r))) => {
+                // sshd's limit on the requests of a connection, whatever
+                // the answers to them were.
+                if self.common.auth_attempts >= MAX_AUTH_REQUESTS {
+                    self.common
+                        .disconnect(Disconnect::ProtocolError, TOO_MANY_FAILURES, "")?;
+                    return Ok(());
+                }
                 let mut r = map_err!(Decoder::new(r))?;
                 enc.server_read_auth_request(
                     rejection_wait_until,
@@ -283,7 +300,7 @@ impl Session {
                     &mut self.common.auth_user,
                 )
                 .await?;
-                self.common.auth_attempts += 1;
+                self.common.auth_attempts = self.common.auth_attempts.saturating_add(1);
                 if exhausted(&enc.state) {
                     self.common
                         .disconnect(Disconnect::ProtocolError, TOO_MANY_FAILURES, "")?;
@@ -2574,6 +2591,69 @@ mod tests {
     }
 
     /// A handler that keeps every default.
+    /// What a refused client still holds is the packet and its user name
+    /// once: the handler gets the name and the password from the packet.
+    #[tokio::test]
+    async fn a_password_request_is_not_copied_for_the_handler() {
+        #[derive(Default)]
+        struct Places(Vec<(usize, usize)>);
+
+        impl Handler for Places {
+            type Error = Error;
+
+            async fn auth_password_bytes(
+                &mut self,
+                user: &[u8],
+                password: &[u8],
+            ) -> Result<Auth, Self::Error> {
+                self.0
+                    .extend([user, password].map(|part| (part.as_ptr().addr(), part.len())));
+                Ok(Auth::reject())
+            }
+        }
+
+        let mut session = test_auth_session();
+        let mut handler = Places::default();
+        for user in [&[0xff; 1000][..], &[b'u'; 1000]] {
+            let packet = password_packet(user, b"secret", None);
+            session.process_packet(&mut handler, &packet).await.unwrap();
+            let start = packet.as_ptr().addr();
+            for (place, len) in handler.0.drain(..) {
+                assert!(start <= place && place + len <= start + packet.len());
+            }
+            assert_eq!(session.common.auth_user.capacity(), 0);
+        }
+    }
+
+    /// The requests of a connection are limited as sshd limits them, also
+    /// those that are no failure.
+    #[tokio::test]
+    async fn a_connection_makes_no_more_requests_than_sshd_lets_it() {
+        struct Offered;
+
+        impl Handler for Offered {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                _public_key: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+        }
+
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let probe = publickey_probe_packet("alice", private.public_key());
+        let mut session = test_auth_session();
+        for _ in 0..1024 {
+            session.process_packet(&mut Offered, &probe).await.unwrap();
+        }
+        assert!(!session.common.disconnected);
+        session.process_packet(&mut Offered, &probe).await.unwrap();
+        assert!(session.common.disconnected);
+    }
+
     struct Defaults;
 
     impl Handler for Defaults {
@@ -2779,6 +2859,10 @@ mod tests {
 /// `MaxAuthTries` times.
 const TOO_MANY_FAILURES: &str = "Too many authentication failures";
 
+/// How many authentication requests a connection may make, as OpenSSH's
+/// `sshd` counts them.
+const MAX_AUTH_REQUESTS: usize = 1024;
+
 /// Whether the last rejection reached `max_auth_attempts`.
 fn exhausted(state: &EncryptedState) -> bool {
     matches!(state, EncryptedState::WaitingAuthRequest(a) if a.is_exhausted())
@@ -2812,16 +2896,17 @@ impl Encrypted {
         // The user name is read as bytes: a client may send one that is not
         // UTF-8, which is a failed attempt, not a reason to drop the
         // connection. Only the "password" method passes it on as it came.
-        let user_bytes = map_err!(Bytes::decode(r))?;
-        let user_is_utf8 = str::from_utf8(&user_bytes).is_ok();
-        let user = String::from_utf8_lossy(&user_bytes).into_owned();
-        let service_name = map_err!(String::decode(r))?;
+        let user_bytes = read_string(original_packet, r)?;
+        let user = str::from_utf8(user_bytes).ok();
+        let service_name = read_string(original_packet, r)?;
         // The method name is read as bytes as well: one that is not UTF-8 is
         // an unknown method.
-        let method = map_err!(Bytes::decode(r))?;
+        let method = read_string(original_packet, r)?;
         debug!(
-            "name: {user:?} {service_name:?} {:?}",
-            String::from_utf8_lossy(&method)
+            "name: {:?} {:?} {:?}",
+            String::from_utf8_lossy(user_bytes),
+            String::from_utf8_lossy(service_name),
+            String::from_utf8_lossy(method)
         );
 
         // OpenSSH's sshd sends the banner on the first auth request. Some
@@ -2839,7 +2924,7 @@ impl Encrypted {
             }
         }
 
-        if service_name == "ssh-connection" {
+        if service_name == b"ssh-connection" {
             {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
@@ -2847,13 +2932,13 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                if auth_request.bind_or_reset_principal(&user_bytes, &service_name) {
+                if auth_request.bind_or_reset_principal(user_bytes, "ssh-connection") {
                     auth_user.clear();
                 }
                 auth_request.partial_success = false;
             }
 
-            if method.as_ref() == b"password" {
+            if method == b"password" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -2861,27 +2946,25 @@ impl Encrypted {
                     unreachable!()
                 };
                 auth_user.clear();
-                auth_user.push_str(&user);
                 let change = map_err!(u8::decode(r))? != 0;
-                let password = map_err!(Bytes::decode(r))?;
+                let password = read_string(original_packet, r)?;
                 if change {
-                    let _new_password = map_err!(Bytes::decode(r))?;
+                    let _new_password = read_string(original_packet, r)?;
                 }
                 map_err!(ensure_end(r))?;
                 if change {
                     // A password change is not supported: the request fails
                     // and, as in OpenSSH's sshd, "password" stays offered.
-                    auth_user.clear();
-                    let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::PasswordChange);
+                    let rejected = Rejected::counted(user_bytes, method, AuthRejection::PasswordChange);
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                     return Ok(());
                 }
-                let auth = handler.auth_password_bytes(&user_bytes, &password).await?;
+                let auth = handler.auth_password_bytes(user_bytes, password).await?;
                 if let Auth::Accept = auth {
+                    auth_user.push_str(&String::from_utf8_lossy(user_bytes));
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
                 } else {
-                    auth_user.clear();
                     if let Auth::Reject {
                         proceed_with_methods,
                         partial_success,
@@ -2899,49 +2982,51 @@ impl Encrypted {
                     }
                     // The default `auth_password_bytes` rejects a user name
                     // or password that is not UTF-8.
-                    let reason = if !user_is_utf8 {
+                    let reason = if user.is_none() {
                         AuthRejection::UserNotUtf8
-                    } else if str::from_utf8(&password).is_err() {
+                    } else if str::from_utf8(password).is_err() {
                         AuthRejection::PasswordNotUtf8
                     } else {
                         AuthRejection::Handler
                     };
-                    let rejected = Rejected::counted(&user_bytes, &method, reason);
+                    let rejected = Rejected::counted(user_bytes, method, reason);
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
                 Ok(())
-            } else if method.as_ref() == b"publickey" && !user_is_utf8 {
-                // No method but `password` takes a user name that is not
-                // UTF-8. The request is still read in full, as for any
-                // user: a malformed one ends the connection.
-                let is_real = map_err!(u8::decode(r))?;
-                let _algorithm = map_err!(String::decode(r))?;
-                let _key = map_err!(Bytes::decode(r))?;
-                if is_real != 0 {
-                    let _signature = map_err!(Bytes::decode(r))?;
-                }
-                map_err!(ensure_end(r))?;
-                let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
-                {
-                    a
-                } else {
-                    unreachable!()
+            } else if method == b"publickey" {
+                let Some(user) = user else {
+                    // No method but `password` takes a user name that is not
+                    // UTF-8. The request is still read in full, as for any
+                    // user: a malformed one ends the connection.
+                    let is_real = map_err!(u8::decode(r))?;
+                    let _algorithm = map_err!(String::decode(r))?;
+                    let _key = read_string(original_packet, r)?;
+                    if is_real != 0 {
+                        let _signature = read_string(original_packet, r)?;
+                    }
+                    map_err!(ensure_end(r))?;
+                    let auth_request =
+                        if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
+                            a
+                        } else {
+                            unreachable!()
+                        };
+                    auth_user.clear();
+                    let rejected =
+                        Rejected::counted(user_bytes, method, AuthRejection::UserNotUtf8);
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
+                    return Ok(());
                 };
-                auth_user.clear();
-                let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8);
-                reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
-                Ok(())
-            } else if method.as_ref() == b"publickey" {
                 self.server_read_auth_request_pk(
                     until,
                     handler,
                     original_packet,
                     auth_user,
-                    &user,
+                    user,
                     r,
                 )
                 .await
-            } else if method.as_ref() == b"none" {
+            } else if method == b"none" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -2955,17 +3040,17 @@ impl Encrypted {
                 // is a query of the methods, no failure.
                 let counted = initial_auth_until.is_none();
 
-                if !user_is_utf8 {
+                let Some(user) = user else {
                     auth_user.clear();
                     let rejected = Rejected {
                         counted,
-                        ..Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8)
+                        ..Rejected::counted(user_bytes, method, AuthRejection::UserNotUtf8)
                     };
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                     return Ok(());
-                }
+                };
 
-                let auth = handler.auth_none(&user).await?;
+                let auth = handler.auth_none(user).await?;
                 if let Auth::Accept = auth {
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
@@ -2988,12 +3073,12 @@ impl Encrypted {
                     }
                     let rejected = Rejected {
                         counted,
-                        ..Rejected::counted(&user_bytes, &method, AuthRejection::Handler)
+                        ..Rejected::counted(user_bytes, method, AuthRejection::Handler)
                     };
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
                 Ok(())
-            } else if method.as_ref() == b"keyboard-interactive" {
+            } else if method == b"keyboard-interactive" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -3001,30 +3086,31 @@ impl Encrypted {
                     unreachable!()
                 };
                 let _ = map_err!(String::decode(r))?; // language_tag, deprecated.
-                let submethods = map_err!(String::decode(r))?;
+                let submethods = str::from_utf8(read_string(original_packet, r)?)
+                    .map_err(|_| Error::Inconsistent)?;
                 map_err!(ensure_end(r))?;
                 auth_user.clear();
-                if !user_is_utf8 {
+                let Some(user) = user else {
                     let rejected =
-                        Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8);
+                        Rejected::counted(user_bytes, method, AuthRejection::UserNotUtf8);
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                     return Ok(());
-                }
-                auth_user.push_str(&user);
+                };
+                auth_user.push_str(user);
                 debug!("{submethods:?}");
                 auth_request.current = Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
                     expected_responses: 0,
                 });
                 let auth = handler
-                    .auth_keyboard_interactive(&user, &submethods, None)
+                    .auth_keyboard_interactive(user, submethods, None)
                     .await?;
                 if reply_userauth_info_response(
                     until,
                     handler,
                     auth_request,
                     &mut self.write,
-                    &user,
+                    user,
                     auth,
                 )
                 .await?
@@ -3042,7 +3128,7 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::Method);
+                let rejected = Rejected::counted(user_bytes, method, AuthRejection::Method);
                 reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 Ok(())
             }
@@ -3075,11 +3161,11 @@ impl Encrypted {
 
         let is_real = map_err!(u8::decode(r))?;
 
-        let pubkey_algo = map_err!(Bytes::decode(r))?;
-        let pubkey_key = map_err!(Bytes::decode(r))?;
+        let pubkey_algo = read_string(original_packet, r)?;
+        let pubkey_key = read_string(original_packet, r)?;
         // A name that is not UTF-8 names no algorithm: it fails below.
-        let pubkey_algo = String::from_utf8_lossy(&pubkey_algo).into_owned();
-        let key_or_cert = decode_offered_key(&pubkey_algo, &pubkey_key);
+        let pubkey_algo = str::from_utf8(pubkey_algo).unwrap_or_default();
+        let key_or_cert = decode_offered_key(pubkey_algo, pubkey_key);
 
         // Parse the public key or certificate
         match key_or_cert {
@@ -3127,10 +3213,10 @@ impl Encrypted {
                 // certificate, the signature algorithm its type maps to.
                 let requested_algo = match pk_or_cert {
                     PublicKeyOrCertificate::PublicKey { .. } => {
-                        ssh_key::Algorithm::new(&pubkey_algo)
+                        ssh_key::Algorithm::new(pubkey_algo)
                     }
                     PublicKeyOrCertificate::Certificate(_) => {
-                        ssh_key::Algorithm::new_certificate_ext(&pubkey_algo)
+                        ssh_key::Algorithm::new_certificate_ext(pubkey_algo)
                     }
                 };
 
@@ -3151,7 +3237,7 @@ impl Encrypted {
                     {
                         *sent_pk_ok
                             && algo.as_slice() == pubkey_algo.as_bytes()
-                            && key.as_slice() == pubkey_key.as_ref()
+                            && key.as_slice() == pubkey_key
                     } else {
                         false
                     };
@@ -3265,11 +3351,6 @@ impl Encrypted {
                     let auth = handler.auth_publickey_offered(user, offer).await?;
                     match auth {
                         Auth::Accept => {
-                            let mut public_key = Vec::new();
-                            public_key.extend_from_slice(&pubkey_key);
-
-                            let mut algo = Vec::new();
-                            algo.extend_from_slice(pubkey_algo.as_bytes());
                             debug!("pubkey_key: {pubkey_key:?}");
                             push_packet!(self.write, {
                                 self.write.push(msg::USERAUTH_PK_OK);
@@ -3278,8 +3359,8 @@ impl Encrypted {
                             });
 
                             auth_request.current = Some(CurrentRequest::PublicKey {
-                                key: public_key,
-                                algo,
+                                key: pubkey_key.to_vec(),
+                                algo: pubkey_algo.into(),
                                 sent_pk_ok: true,
                             });
                         }
