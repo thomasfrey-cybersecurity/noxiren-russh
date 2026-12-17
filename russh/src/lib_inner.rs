@@ -624,10 +624,8 @@ impl<M: Send> ChannelOpenHandleInner<M> {
         }
     }
 
-    /// Accept the channel open request with a receive window other than the
-    /// configured one, as OpenSSH's sshd opens a session with none and grants
-    /// it when a program starts.
-    pub async fn accept_with_window(mut self, window: u32) {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn accept_in_window(mut self, window: u32) {
         if let Some(mut pending) = self.inner.take() {
             pending.window_size = window;
             pending.channel_params.sender_window_size = window;

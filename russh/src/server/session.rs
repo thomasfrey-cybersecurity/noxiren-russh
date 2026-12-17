@@ -229,6 +229,17 @@ pub use crate::PendingChannelOpen;
 /// `AdministrativelyProhibited` rejection to the client.
 pub type ChannelOpenHandle = crate::ChannelOpenHandleInner<Msg>;
 
+impl ChannelOpenHandle {
+    /// Accept the channel open request with a receive window other than the
+    /// configured one, as OpenSSH's sshd opens a session with none and grants
+    /// it when a program starts ([`Handle::grant_window`]). It needs
+    /// [`Config::manual_window`]: without it the window grows to
+    /// [`Config::window_size`] with the first data.
+    pub async fn accept_with_window(self, window: u32) {
+        self.accept_in_window(window);
+    }
+}
+
 #[derive(Clone, Debug)]
 /// Handle to a session, used to send messages to a client outside of
 /// the request/response cycle.
@@ -826,16 +837,8 @@ impl Session {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&id);
-                // Joined grants are applied up to the largest window: one
-                // that does not fit whole is not lost whole.
-                let room = self
-                    .common
-                    .encrypted
-                    .as_ref()
-                    .and_then(|enc| enc.channels.get(&id))
-                    .map(|channel| u32::MAX - channel.sender_window_size);
-                if let (Some(bytes), Some(room)) = (bytes, room) {
-                    self.grant_window(id, bytes.min(room))?;
+                if let Some(bytes) = bytes {
+                    self.grant_window(id, bytes)?;
                 }
             }
             Msg::EndOfWrite { id } => {

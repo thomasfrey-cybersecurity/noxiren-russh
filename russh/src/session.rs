@@ -201,6 +201,18 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| channel.confirmed)
     }
 
+    /// The channel the channel message `message` is for, if we closed it and
+    /// the peer has not yet.
+    pub(crate) fn closed_channel_of(&self, message: &[u8]) -> Option<ChannelId> {
+        let (&kind, body) = message.split_first()?;
+        if !(msg::CHANNEL_WINDOW_ADJUST..=msg::CHANNEL_FAILURE).contains(&kind) {
+            return None;
+        }
+        let id = ChannelId(u32::from_be_bytes(*body.first_chunk()?));
+        let channel = self.encrypted.as_ref()?.channels.get(&id)?;
+        channel.local_close_sent.then_some(id)
+    }
+
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
     /// as the reply to a local open that is still waiting for one. Channels
     /// opened by the peer are inserted already confirmed, so they never match.
@@ -405,12 +417,35 @@ impl Encrypted {
         Ok(())
     }
 
+    /// Take the peer's confirmation of a channel we opened, and send the end
+    /// of file and the close asked for before it. Returns false if there is
+    /// no such channel.
+    pub(crate) fn confirm_channel(
+        &mut self,
+        channel: ChannelId,
+        confirmation: &crate::parsing::ChannelOpenConfirmation,
+    ) -> Result<bool, crate::Error> {
+        let Some(ch) = self.channels.get_mut(&channel) else {
+            return Ok(false);
+        };
+        ch.confirm(confirmation);
+        let (eof, close) = ch.take_pending_controls();
+        if eof {
+            self.eof(channel)?;
+        }
+        if close {
+            self.close(channel)?;
+        }
+        Ok(true)
+    }
+
     pub fn eof(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ch) = self.channels.get_mut(&channel) {
             if ch.local_close_sent || ch.pending_close || ch.peer_close_received {
                 return Ok(());
             }
-            if !ch.pending_data.is_empty() {
+            // Before the peer confirmed the channel we do not know its number.
+            if !ch.pending_data.is_empty() || !ch.confirmed {
                 ch.pending_eof = true;
                 return Ok(());
             }
@@ -429,7 +464,7 @@ impl Encrypted {
             if ch.local_close_sent {
                 return Ok(());
             }
-            if !ch.pending_data.is_empty() {
+            if !ch.pending_data.is_empty() || !ch.confirmed {
                 ch.pending_close = true;
                 return Ok(());
             }
@@ -641,8 +676,9 @@ impl Encrypted {
 
     /// Grow `channel`'s receive window by `add` bytes with a
     /// `CHANNEL_WINDOW_ADJUST`. Does nothing for an unknown channel, one the
-    /// peer has not confirmed yet, one that is closing, an empty grant, or a
-    /// grant that would take the window past `u32::MAX` (RFC 4254 §5.2).
+    /// peer has not confirmed yet, one that is closing, or an empty grant. A
+    /// grant that would take the window past `u32::MAX` (RFC 4254 §5.2)
+    /// grows it to `u32::MAX`.
     pub fn grant_window(&mut self, channel: ChannelId, add: u32) -> Result<(), crate::Error> {
         if add == 0 {
             return Ok(());
@@ -655,15 +691,16 @@ impl Encrypted {
             {
                 return Ok(());
             }
-            let Some(size) = channel.sender_window_size.checked_add(add) else {
+            let add = add.min(u32::MAX - channel.sender_window_size);
+            if add == 0 {
                 return Ok(());
-            };
+            }
             push_packet!(self.write, {
                 self.write.push(msg::CHANNEL_WINDOW_ADJUST);
                 channel.recipient_channel.encode(&mut self.write)?;
                 add.encode(&mut self.write)?;
             });
-            channel.sender_window_size = size;
+            channel.sender_window_size += add;
             channel.window_opened = true;
         }
         Ok(())
@@ -2233,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_window_ignores_empty_overflowing_and_unknown_grants() {
+    fn grant_window_caps_at_the_largest_window_and_ignores_unknown_channels() {
         let channel_id = ChannelId(10);
         let mut encrypted = test_encrypted();
         encrypted
@@ -2241,16 +2278,17 @@ mod tests {
             .insert(channel_id, test_ready_channel(channel_id, 42));
 
         encrypted.grant_window(channel_id, 0).unwrap();
-        encrypted.grant_window(channel_id, u32::MAX).unwrap();
         encrypted.grant_window(ChannelId(11), 4096).unwrap();
 
         assert_eq!(encrypted.channels[&channel_id].sender_window_size, 1024);
         assert!(encrypted.write.is_empty());
 
-        // The largest grant that still fits is sent.
-        encrypted.grant_window(channel_id, u32::MAX - 1024).unwrap();
+        // A grant goes up to the largest window, and none past it.
+        encrypted.grant_window(channel_id, u32::MAX).unwrap();
+        encrypted.grant_window(channel_id, 1).unwrap();
         assert_eq!(encrypted.channels[&channel_id].sender_window_size, u32::MAX);
         assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_WINDOW_ADJUST]);
+        assert_eq!(encrypted.write[9..], (u32::MAX - 1024).to_be_bytes());
     }
 
     #[test]

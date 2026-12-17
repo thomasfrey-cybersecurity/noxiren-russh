@@ -510,6 +510,18 @@ impl Session {
         client: &mut H,
         buf: &[u8],
     ) -> Result<(), H::Error> {
+        if let Some(id) = self.common.closed_channel_of(buf) {
+            // Whatever the peer still had to send is for nobody.
+            if matches!(
+                buf.first(),
+                Some(&(msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA))
+            ) {
+                return Ok(());
+            }
+            if let Some(channel) = self.channels.get_mut(&id) {
+                channel.closed = true;
+            }
+        }
         match buf.split_first() {
             Some((&msg::CHANNEL_OPEN_CONFIRMATION, reader)) => {
                 let mut reader = map_err!(Decoder::new(reader))?;
@@ -522,9 +534,7 @@ impl Session {
                     return Err(crate::Error::Inconsistent.into());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if let Some(parameters) = enc.channels.get_mut(&local_id) {
-                        parameters.confirm(&msg);
-                    } else {
+                    if !enc.confirm_channel(local_id, &msg)? {
                         // We've not requested this channel, close connection.
                         return Err(crate::Error::Inconsistent.into());
                     }

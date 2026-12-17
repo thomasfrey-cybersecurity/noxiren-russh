@@ -2240,6 +2240,97 @@ mod tests {
         (session, sender, reply_receiver)
     }
 
+    /// A session with an open channel, and the [`Channel`] nobody reads.
+    fn session_with_channel(
+        confirmed: bool,
+    ) -> (Session, tokio::sync::mpsc::Sender<Msg>, Channel<Msg>, ChannelId) {
+        let (mut session, sender, replies) = keyboard_interactive_session();
+        drop(replies);
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        let id = enc.new_channel(1 << 21, 32768);
+        if confirmed {
+            let confirmation = confirmation(id, 5);
+            enc.confirm_channel(id, &confirmation).unwrap();
+        }
+        let (channel, channel_ref) = Channel::new(id, sender.clone(), 32768, 1 << 21, 4);
+        session.channels.insert(id, channel_ref);
+        (session, sender, channel, id)
+    }
+
+    /// The server's confirmation of our channel `id` with its number.
+    fn confirmation(id: ChannelId, number: u32) -> crate::parsing::ChannelOpenConfirmation {
+        let packet = confirmation_packet(id, number);
+        let mut r = ssh_encoding::Decoder::new(&packet[1..]).unwrap();
+        crate::parsing::ChannelOpenConfirmation::parse(&mut r).unwrap()
+    }
+
+    fn confirmation_packet(id: ChannelId, number: u32) -> Vec<u8> {
+        let mut packet = vec![crate::msg::CHANNEL_OPEN_CONFIRMATION];
+        for value in [id.0, number, 1 << 21, 32768] {
+            value.encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    fn channel_message(kind: u8, id: ChannelId, rest: &[&[u8]]) -> Vec<u8> {
+        let mut packet = vec![kind];
+        id.encode(&mut packet).unwrap();
+        for part in rest {
+            part.encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    /// What the server still sends on a channel we closed does not hold up
+    /// the session when nobody reads the channel any more.
+    #[tokio::test]
+    async fn a_closed_channel_nobody_reads_does_not_hold_up_the_session() {
+        let (mut session, _sender, mut channel, id) = session_with_channel(true);
+        session.close(id).unwrap();
+        let mut exit_status = channel_message(crate::msg::CHANNEL_REQUEST, id, &[b"exit-status"]);
+        exit_status.extend_from_slice(&[0, 0, 0, 0, 3]);
+        let data = channel_message(crate::msg::CHANNEL_DATA, id, &[b"x"]);
+        let from_server = async {
+            for _ in 0..10 {
+                session.process_packet(&mut TestHandler, &data).await.unwrap();
+            }
+            for _ in 0..10 {
+                session.process_packet(&mut TestHandler, &exit_status).await.unwrap();
+            }
+            let close = channel_message(crate::msg::CHANNEL_CLOSE, id, &[]);
+            session.process_packet(&mut TestHandler, &close).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), from_server)
+            .await
+            .expect("held up");
+        assert!(session.channels.is_empty());
+        assert!(matches!(
+            channel.wait().await,
+            Some(ChannelMsg::ExitStatus { exit_status: 3 })
+        ));
+    }
+
+    /// A channel closed before the server confirmed it is closed under the
+    /// server's number once that is known.
+    #[tokio::test]
+    async fn a_channel_closed_before_its_confirmation_is_closed_after_it() {
+        let (mut session, _sender, _channel, id) = session_with_channel(false);
+        session.eof(id).unwrap();
+        session.close(id).unwrap();
+        assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+        session
+            .process_packet(&mut TestHandler, &confirmation_packet(id, 5))
+            .await
+            .unwrap();
+        let write = &session.common.encrypted.as_ref().unwrap().write;
+        let of_five = |kind| [0, 0, 0, 5, kind, 0, 0, 0, 5];
+        assert_eq!(
+            *write,
+            [of_five(crate::msg::CHANNEL_EOF), of_five(crate::msg::CHANNEL_CLOSE)].concat()
+        );
+    }
+
     const HOSTKEYS_SESSION_ID: &[u8] = b"hostkeys-session-id";
 
     /// An authenticated session with one outstanding `hostkeys-prove-00` request.

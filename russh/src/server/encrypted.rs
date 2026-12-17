@@ -352,6 +352,19 @@ impl Session {
                         }
                     }
                 }
+                // With `openssh_connection` they were ignored above.
+                if let Some(id) = self.common.closed_channel_of(buf) {
+                    // Whatever the peer still had to send is for nobody.
+                    if matches!(
+                        buf.first(),
+                        Some(&(crate::msg::CHANNEL_DATA | crate::msg::CHANNEL_EXTENDED_DATA))
+                    ) {
+                        return Ok(());
+                    }
+                    if let Some(channel) = self.channels.get_mut(&id) {
+                        channel.closed = true;
+                    }
+                }
                 let mut r = map_err!(Decoder::new(r))?;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
@@ -3793,9 +3806,7 @@ impl Session {
                     return Err(Error::Inconsistent.into());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if let Some(parameters) = enc.channels.get_mut(&local_id) {
-                        parameters.confirm(&msg);
-                    } else {
+                    if !enc.confirm_channel(local_id, &msg)? {
                         // We've not requested this channel, close connection.
                         return Err(Error::Inconsistent.into());
                     }
