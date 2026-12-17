@@ -72,6 +72,8 @@ impl Handler for Probe {
     ) -> Result<(), Self::Error> {
         self.record(format!("open {}", channel.id()));
         self.shared.lock().unwrap().handle = Some(session.handle());
+        let limit = session.common.encrypted.as_ref().map(|enc| enc.output_limit);
+        self.record(format!("holds {}", limit.unwrap()));
         if self.disconnect_open {
             // As sshd after `no-more-sessions@openssh.com`: the reply
             // handle is dropped, and no refusal follows the disconnect.
@@ -183,6 +185,7 @@ impl Handler for Probe {
 }
 
 struct Raw {
+    keys: Vec<PrivateKey>,
     stream: tokio::net::TcpStream,
     shared: Arc<Mutex<Shared>>,
     /// What came before the expected packet and was skipped.
@@ -213,6 +216,7 @@ impl Raw {
         config.openssh_connection = true;
         config.manual_window = true;
         config.window_size = WINDOW_MAX;
+        let keys = config.keys.clone();
         let config = Arc::new(config);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let probe = Probe {
@@ -235,6 +239,7 @@ impl Raw {
         let _kexinit = read_packet(&mut stream).await.unwrap();
         raw_client_no_crypto_kex(&mut stream).await.unwrap();
         let mut raw = Self {
+            keys,
             stream,
             shared,
             host_keys: 0,
@@ -923,8 +928,11 @@ async fn no_proof_is_made_without_a_reply() {
     let mut prove = vec![GLOBAL_REQUEST];
     encode_string(&mut prove, b"hostkeys-prove-00@openssh.com");
     prove.push(0);
+    for key in &raw.keys {
+        encode_string(&mut prove, &key.public_key().to_bytes().unwrap());
+    }
     raw.send(&prove).await;
-    raw.saw("prove 0 0").await;
+    raw.saw("prove 1 0").await;
     assert_eq!(raw.open(0).await, 0);
 }
 
@@ -1135,5 +1143,256 @@ async fn a_stalling_client_is_disconnected_all_the_same() {
             .await
             .expect("still connected")
             .unwrap();
+    }
+}
+
+/// An exit status sent through a handle follows the data sent before it,
+/// also where that was joined and the window took only a part.
+#[tokio::test]
+async fn an_exit_status_keeps_its_place_behind_joined_data() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    raw.exec(0).await;
+    let handle = raw.handle();
+    handle.data(ChannelId(0), "a").await.unwrap();
+    raw.silent().await;
+    handle.data(ChannelId(0), "bcd").await.unwrap();
+    handle.exit_status_request(ChannelId(0), 0).await.unwrap();
+    handle.close(ChannelId(0)).await.unwrap();
+    for (window, data) in [(2, &["a", "b"][..]), (2, &["cd"])] {
+        raw.send(&message(WINDOW_ADJUST, &[0, window])).await;
+        for data in data {
+            let mut expected = message(DATA, &[0]);
+            encode_string(&mut expected, data.as_bytes());
+            assert_eq!(raw.recv().await, expected);
+        }
+    }
+    assert_eq!(name_of(&raw.recv().await[5..]), b"exit-status");
+    assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+}
+
+/// An overrun of the window is forgiven once a packet fits again, and what
+/// comes after the client's end of file still uses the window up.
+#[tokio::test]
+async fn the_overrun_of_a_window_is_counted_until_a_packet_fits() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open(0).await;
+    raw.exec(channel).await;
+    let handle = raw.handle();
+    for round in 0..3 {
+        // The whole window and all that may exceed it, then a packet that
+        // fits into what is granted next.
+        raw.send(&data(channel, (GRANT + WINDOW_MAX / 10) as usize)).await;
+        for _ in 0..500 {
+            let seen = raw.events().iter().filter(|seen| *seen == "data 0 200").count();
+            if seen > round {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.grant_window(ChannelId(0), GRANT + 1).unwrap();
+        assert_eq!(raw.recv().await, message(WINDOW_ADJUST, &[0, GRANT + 1]));
+        raw.send(&data(channel, 1)).await;
+    }
+    raw.send(&message(EOF, &[channel])).await;
+    raw.saw("eof 0").await;
+    raw.send(&data(channel, GRANT as usize)).await;
+    raw.saw(&format!("ignored 0 {DATA} 109")).await;
+    raw.silent().await;
+    // Connection still up.
+    assert_eq!(raw.open(1).await, 1);
+}
+
+/// Old clients may send extended data after their end of file.
+#[test]
+fn extended_data_after_the_end_of_file_is_for_old_clients() {
+    for (client_id, allowed) in [
+        (&b"SSH-2.0-OpenSSH_2.9p2"[..], true),
+        (b"SSH-2.0-OpenSSH_3.0.2p1", true),
+        (b"SSH-2.0-OpenSSH_3.1p1", true),
+        (b"SSH-2.0-Sun_SSH_1.0.1", true),
+        (b"SSH-2.0-OpenSSH_3.2.3p1", false),
+        (b"SSH-2.0-OpenSSH_10.0p2", false),
+        (b"SSH-2.0-Sun_SSH_1.1", false),
+        (b"SSH-2.0", false),
+    ] {
+        assert_eq!(
+            crate::server::session::extended_data_after_eof(client_id),
+            allowed
+        );
+    }
+}
+
+/// The client may open its window up to the largest one, not past it.
+#[tokio::test]
+async fn a_window_adjustment_up_to_the_limit_is_taken() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let channel = raw.open_with(0, 10, 32768).await;
+    raw.send(&message(WINDOW_ADJUST, &[channel, u32::MAX - 10])).await;
+    raw.silent().await;
+    assert_eq!(raw.open(1).await, 1);
+    raw.send(&message(WINDOW_ADJUST, &[channel, 1])).await;
+    raw.ended().await;
+}
+
+/// Data is joined up to the largest packet sshd sends and no further.
+#[tokio::test]
+async fn joined_data_fills_a_packet() {
+    for (second, packets) in [(20_000, vec![32_768]), (20_001, vec![12_768, 20_001])] {
+        let mut raw = Raw::connect(Options::default()).await;
+        raw.open_with(0, 0, 65_536).await;
+        raw.exec(0).await;
+        let handle = raw.handle();
+        let send = |len: usize| handle.data(ChannelId(0), vec![b'x'; len]);
+        // Without a window this is held, and the rest waits in the queue.
+        send(1).await.unwrap();
+        raw.silent().await;
+        send(12_768).await.unwrap();
+        send(second).await.unwrap();
+        raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
+        for len in [1].into_iter().chain(packets) {
+            let packet = raw.recv().await;
+            assert_eq!(packet[0], DATA);
+            assert_eq!(BigEndian::read_u32(&packet[5..9]), len);
+        }
+    }
+}
+
+/// A client whose first line is no identification, or that of another
+/// version of the protocol, is told so in clear text.
+#[tokio::test]
+async fn a_refused_identification_is_answered_with_sshds_text() {
+    use tokio::io::AsyncReadExt;
+
+    const INVALID: &str = "Invalid SSH identification string.\r\n";
+    const VERSIONS: &str = "Protocol major versions differ.\r\n";
+    let long = [&[b'a'; 400][..], b"\r\n"].concat();
+    for (line, openssh, text) in [
+        (&b"GET / HTTP/1.0\r\n"[..], true, INVALID),
+        (b"SSH-2.0\r\n", true, INVALID),
+        (b"SSH-1.5-\r\n", true, INVALID),
+        (&long, true, INVALID),
+        (b"SSH-1.5-x\r\n", true, VERSIONS),
+        (b"SSH-3.0-x\n", true, VERSIONS),
+        (b"GET / HTTP/1.0\r\n", false, ""),
+        (b"SSH-1.5-x\r\n", false, ""),
+    ] {
+        let mut config = Arc::try_unwrap(no_crypto_server_config()).unwrap();
+        config.openssh_connection = openssh;
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(line).await.unwrap();
+        let ended = start_stream(Arc::new(config), server, TestEnd).await;
+        assert!(matches!(ended.err(), Some(crate::Error::Version)));
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        let (_, answer) = answer.split_once("\r\n").unwrap();
+        assert_eq!(answer, text, "{}", String::from_utf8_lossy(line));
+    }
+}
+
+struct TestEnd;
+
+impl Handler for TestEnd {
+    type Error = crate::Error;
+}
+
+/// The sessions of a server hold a limited amount of output.
+#[tokio::test]
+async fn the_output_a_session_holds_is_limited() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open(0).await;
+    raw.saw(&format!("holds {}", crate::session::MAX_HELD_OUTPUT))
+        .await;
+}
+
+/// OpenSSH's client takes the tags of each UMAC on packets of many sizes,
+/// and the server its tags.
+#[cfg(all(unix, feature = "mac-umac", feature = "cipher-aes-ctr"))]
+#[tokio::test]
+async fn the_umac_tags_are_those_of_openssh() {
+    struct Printer;
+
+    impl Handler for Printer {
+        type Error = crate::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            for len in [1, 2, 900, 1023, 1024, 1025, 2048, 5000, 32_000] {
+                session.data(channel, vec![b'x'; len])?;
+            }
+            session.exit_status_request(channel, data.len() as u32)?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+    }
+
+    let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+    let config = Arc::new(Config {
+        keys: vec![key],
+        preferred: crate::Preferred {
+            mac: Cow::Borrowed(&[
+                crate::mac::UMAC_64,
+                crate::mac::UMAC_128,
+                crate::mac::UMAC_64_ETM,
+                crate::mac::UMAC_128_ETM,
+            ]),
+            ..crate::Preferred::default()
+        },
+        ..Config::default()
+    });
+    for mac in [
+        "umac-64@openssh.com",
+        "umac-128@openssh.com",
+        "umac-64-etm@openssh.com",
+        "umac-128-etm@openssh.com",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let server = config.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = run_stream(server, socket, Printer).await.unwrap().await;
+        });
+        let mut ssh = tokio::process::Command::new("ssh");
+        ssh.args(["-F", "none", "-n", "-T", "-p", &port, "-c", "aes128-ctr", "-m", mac]);
+        for option in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=no",
+            "UserKnownHostsFile=/dev/null",
+            "GlobalKnownHostsFile=/dev/null",
+            "UpdateHostKeys=no",
+            "IdentityAgent=none",
+            "IdentityFile=none",
+        ] {
+            ssh.args(["-o", option]);
+        }
+        ssh.args(["test@127.0.0.1", &"c".repeat(101)]);
+        ssh.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), ssh.output())
+            .await
+            .expect("the client does not end")
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(101), "{mac}: {errors}");
+        assert_eq!(output.stdout.len(), 43_023, "{mac}: {errors}");
     }
 }

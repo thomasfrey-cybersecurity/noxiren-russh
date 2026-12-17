@@ -55,6 +55,7 @@ pub fn bench(c: &mut Criterion) {
 
 /// Tags 32 KiB packets, the size OpenSSH fills a channel packet to, and
 /// small ones with each MAC.
+#[cfg(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))]
 pub fn bench_macs(c: &mut Criterion) {
     const BENCHED_MACS: &[crate::mac::Name] = &[
         crate::mac::HMAC_SHA256_ETM,

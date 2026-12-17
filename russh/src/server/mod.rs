@@ -154,10 +154,13 @@ pub struct Config {
     ///   [`Handler::channel_close`] is called and the application closes the
     ///   channel when its program ended. The application closes every channel
     ///   exactly once, as its last message for it, and grants no window after
-    ///   it, since the number is used again;
+    ///   it, since the number is used again. One that was written to through
+    ///   a [`Handle`] is closed through the same handle: a message still in
+    ///   its queue would go to the next channel with the number;
     /// - the application answers the client's channel opens in the handler
-    ///   method, before it returns: a channel request that comes before the
-    ///   answer is ignored, as sshd ignores it for a channel still connecting;
+    ///   method, before it returns: whatever comes for the channel before the
+    ///   answer is ignored. sshd ignores data for a channel still connecting,
+    ///   but refuses requests and takes window adjustments and closes;
     /// - a message for a channel that does not exist, or that cannot be
     ///   parsed, ends the connection with sshd's text
     ///   ([`Handler::protocol_error`]);

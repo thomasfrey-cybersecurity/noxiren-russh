@@ -3649,8 +3649,9 @@ impl Session {
                 .as_ref()
                 .and_then(|enc| enc.channels.get(&ChannelId(id)))
         };
-        // The handler has not answered the open yet: sshd ignores what comes
-        // for a channel that is still connecting.
+        // The handler has not answered the open yet. sshd ignores data for a
+        // channel that is still connecting; here nothing else has an effect
+        // either (`Config::openssh_connection`).
         let reserved = |id: u32| self.reserved_channels.contains(&ChannelId(id));
 
         if msg == msg::CHANNEL_REQUEST {
