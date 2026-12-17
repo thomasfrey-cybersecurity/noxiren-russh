@@ -253,9 +253,14 @@ impl Handle {
         ext: Option<u32>,
         mut data: bytes::Bytes,
     ) -> Result<(), bytes::Bytes> {
+        // Another channel may take over the number while this one waits.
+        let of = self.rooms.of(id);
         loop {
             let rest = data.clone();
-            let room = self.rooms.take(id, data.len()).await;
+            let room = match &of {
+                Some(of) => Room::take(of.clone(), data.len()).await,
+                None => None,
+            };
             // What finds no room in an empty channel goes in portions.
             let portion = room.as_ref().map_or(data.len(), Room::bytes);
             let portion = data.split_to(portion);

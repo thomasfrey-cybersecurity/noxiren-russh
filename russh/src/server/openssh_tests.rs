@@ -1052,6 +1052,28 @@ async fn a_large_write_waits_for_its_room() {
     assert!(read == data);
 }
 
+/// What is left of a write that waits for room does not go to the channel
+/// that takes over the number meanwhile.
+#[tokio::test]
+async fn a_large_write_stays_with_its_channel() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    let handle = raw.handle();
+    let mut write = Box::pin(handle.data(ChannelId(0), vec![b'x'; 200_000]));
+    let waited = tokio::time::timeout(Duration::from_millis(200), &mut write);
+    assert!(waited.await.is_err(), "more than 64 KiB are held");
+
+    raw.send(&message(CLOSE, &[0])).await;
+    handle.close(ChannelId(0)).await.unwrap();
+    assert_eq!(raw.recv().await, message(CLOSE, &[0]));
+    assert_eq!(raw.open_with(0, 1 << 20, 32768).await, 0);
+    let _ = tokio::time::timeout(Duration::from_secs(5), write).await.expect("no room");
+    handle.data(ChannelId(0), "y").await.unwrap();
+    let mut expected = message(DATA, &[0]);
+    encode_string(&mut expected, b"y");
+    assert_eq!(raw.recv().await, expected);
+}
+
 /// 64 KiB of a channel's output wait for the client's window and not a byte
 /// more: what writes them waits then, and nothing else does.
 #[tokio::test]

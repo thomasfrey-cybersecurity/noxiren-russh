@@ -32,6 +32,13 @@ pub struct Room {
 }
 
 impl Room {
+    /// Wait until `of` has room for `len` bytes, or for all it holds.
+    pub(crate) async fn take(of: Arc<Semaphore>, len: usize) -> Option<Self> {
+        let bytes = len.min(ROOM);
+        of.acquire_many(u32::try_from(bytes).ok()?).await.ok()?.forget();
+        Some(Self { of, bytes })
+    }
+
     /// How many bytes it is for.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -229,16 +236,11 @@ impl Output {
 pub(crate) struct Rooms(Arc<Mutex<HashMap<ChannelId, Weak<Semaphore>>>>);
 
 impl Rooms {
-    /// Wait until the channel has room for `len` bytes, or for all it holds.
-    /// `None` for a channel without a limit.
-    pub(crate) async fn take(&self, id: ChannelId, len: usize) -> Option<Room> {
-        let of = {
-            let rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            rooms.get(&id)?.upgrade()?
-        };
-        let bytes = len.min(ROOM);
-        of.acquire_many(u32::try_from(bytes).ok()?).await.ok()?.forget();
-        Some(Room { of, bytes })
+    /// The room of the channel that has the number `id` now. `None` for a
+    /// channel without a limit.
+    pub(crate) fn of(&self, id: ChannelId) -> Option<Arc<Semaphore>> {
+        let rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        rooms.get(&id)?.upgrade()
     }
 
     /// Give `channel`, whose number is `id`, output of this kind.
