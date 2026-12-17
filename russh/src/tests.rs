@@ -1597,29 +1597,9 @@ mod future_certificate {
 
     use crate::cert::PublicKeyOrCertificate;
     use crate::keys::agent::client::AgentClient;
+    use crate::keys::test::spawn_agent;
     use crate::server::Session;
     use crate::{client, server};
-
-    /// Helper to spawn an ssh-agent
-    async fn spawn_agent() -> (tokio::process::Child, std::path::PathBuf, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let agent_path = dir.path().join("agent");
-        let agent = tokio::process::Command::new("ssh-agent")
-            .arg("-a")
-            .arg(&agent_path)
-            .arg("-D")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        (agent, agent_path, dir)
-    }
 
     /// Helper to create a test certificate
     fn create_test_cert(ca_key: &PrivateKey, user_key: &PrivateKey) -> ssh_key::Certificate {
@@ -1652,7 +1632,7 @@ mod future_certificate {
         let _ = env_logger::try_init();
 
         // 1. Spawn ssh-agent
-        let (mut agent, agent_path, dir) = spawn_agent().await;
+        let (mut agent, agent_path, dir) = spawn_agent().await.unwrap();
 
         // 2. Create CA key and user key
         let ca_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
