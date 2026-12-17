@@ -262,6 +262,14 @@ impl Handler for Account {
         Ok(answer)
     }
 
+    async fn host_keys_prove(
+        &mut self,
+        _: &[HostKeyProof<'_>],
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // What sshd tells about the line it found in authorized_keys.
         if self.key_found {

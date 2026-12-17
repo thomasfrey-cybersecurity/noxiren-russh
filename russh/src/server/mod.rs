@@ -405,6 +405,19 @@ pub struct HostKeyProof<'a> {
     pub signs: bool,
 }
 
+/// Why russh refuses a `hostkeys-prove-00@openssh.com` request itself; see
+/// [`Handler::host_keys_prove_refused`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeysProveRefusal {
+    /// It does not consist of public keys.
+    Malformed,
+    /// It names a key that is no host key of this server.
+    UnknownKey,
+    /// A signature could not be made.
+    Signature,
+}
+
 /// Server handler. Each client will have their own handler.
 ///
 /// Note: this is an async trait. The trait functions return `impl Future`,
@@ -1195,6 +1208,22 @@ pub trait Handler: Sized {
         async move { Ok(allowed) }
     }
 
+    /// Called for a `hostkeys-prove-00@openssh.com` request that russh
+    /// refuses itself, before it does: it does not reach
+    /// [`Handler::host_keys_prove`], or could not be answered after that
+    /// allowed it. `keys` is how many host keys of this server it names before
+    /// what it is refused for, and `len` how many bytes it has for keys.
+    #[allow(unused_variables)]
+    fn host_keys_prove_refused(
+        &mut self,
+        reason: HostKeysProveRefusal,
+        keys: usize,
+        len: usize,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Called for a message [`Config::openssh_connection`] lets pass without
     /// effect, as sshd does: a message for a channel the application closed
     /// or has not answered the open of, a window adjustment for a channel
@@ -1537,6 +1566,7 @@ where
         pending_limit: 0,
         rekey_started: None,
         host_key_proofs: Default::default(),
+        proof_hash_named: None,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,

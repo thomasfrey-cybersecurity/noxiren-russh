@@ -41,6 +41,8 @@ pub struct Session {
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
     pub(super) ext_info: super::ext_info::ExtInfo,
+    /// See [`super::encrypted::proof_hash_named`].
+    pub(super) proof_hash_named: Option<ssh_key::HashAlg>,
 }
 
 /// How long a disconnect asked for through a [`Handle`] waits for what was
@@ -2010,6 +2012,8 @@ impl Session {
     pub(crate) fn keys_sent(&mut self, newkeys: &NewKeys) -> Result<(), Error> {
         self.common.keys_sent(&newkeys.names, Role::Server);
         if self.common.encrypted.is_none() {
+            self.proof_hash_named =
+                super::encrypted::proof_hash_named(&newkeys.exchange.client_kex_init);
             return self.ext_info.keys_sent(
                 &self.common.config,
                 &newkeys.exchange.client_kex_init,
@@ -2212,6 +2216,7 @@ pub(crate) mod tests {
             pending_limit: 0,
             rekey_started: None,
             host_key_proofs: Default::default(),
+            proof_hash_named: None,
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,

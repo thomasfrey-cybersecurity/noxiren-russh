@@ -23,16 +23,17 @@ use log::{debug, error, trace, warn};
 use msg;
 use signature::Verifier;
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
+use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, HashAlg, Signature};
 use tokio::time::Instant;
 
 use super::*;
 use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
 use crate::keys::PrivateKeyWithHashAlg;
-use crate::keys::key::parse_public_key;
+use crate::keys::key::check_cert_nesting;
 use crate::map_err;
 use crate::parsing::{
-    ChannelOpenConfirmation, ChannelType, OpenChannelMessage, c_string, ensure_end,
+    ChannelOpenConfirmation, ChannelType, OpenChannelMessage, PeerNames, c_string, ensure_end,
 };
 use crate::session::InputUse;
 use super::session::extended_data_after_eof;
@@ -133,22 +134,34 @@ fn decode_terminal_modes_strict(mut encoded: &[u8]) -> Result<Vec<(Pty, u32)>, c
 }
 
 /// The server's keys a `hostkeys-prove-00@openssh.com` request names, as
-/// their places in `keys`.
+/// their places in `keys`, and why it is refused, if it is, with the keys
+/// read before that.
 fn hostkeys_requested(
     keys: &[PrivateKey],
     r: &mut Decoder<impl Reader>,
-) -> Result<Vec<usize>, crate::Error> {
+) -> (Vec<usize>, Result<(), HostKeysProveRefusal>) {
+    let read = |r: &mut Decoder<_>| -> Result<KeyData, Error> {
+        let blob = Bytes::decode(r)?;
+        check_cert_nesting(&blob)?;
+        let mut blob = Decoder::new(&blob[..])?;
+        let key = KeyData::decode(&mut blob)?;
+        ensure_end(&blob)?;
+        Ok(key)
+    };
     let mut requested = Vec::new();
     while !r.is_finished() {
-        let blob = Bytes::decode(r)?;
-        let wanted = parse_public_key(&blob)?;
-        let key = keys
+        let Ok(wanted) = read(r) else {
+            return (requested, Err(HostKeysProveRefusal::Malformed));
+        };
+        let place = keys
             .iter()
-            .position(|key| key.public_key().key_data() == wanted.key_data())
-            .ok_or(crate::Error::UnknownKey)?;
-        requested.push(key);
+            .position(|key| *key.public_key().key_data() == wanted);
+        let Some(place) = place else {
+            return (requested, Err(HostKeysProveRefusal::UnknownKey));
+        };
+        requested.push(place);
     }
-    Ok(requested)
+    (requested, Ok(()))
 }
 
 /// The proofs of host keys made on a connection whose signature would come
@@ -162,12 +175,24 @@ fn signs_alike(key: &PrivateKey) -> bool {
     matches!(key.algorithm(), Algorithm::Ed25519 | Algorithm::Rsa { .. })
 }
 
-/// The hash an RSA host key signs its proof with.
-fn proof_hash(kex_host_key_algorithm: &Algorithm) -> Option<HashAlg> {
-    match kex_host_key_algorithm {
-        Algorithm::Rsa { hash } => *hash,
-        _ => Some(HashAlg::Sha512),
-    }
+/// The hash an RSA host key signs its proof with, where the key exchange did
+/// not settle it: the stronger one of those the client named for the host key
+/// in its first KEXINIT. With neither, `None`, sshd signs with SHA-1; that
+/// the client has no say in what is signed but through the hash of the key
+/// exchange leaves it nothing to make a collision with.
+pub(super) fn proof_hash_named(client_kex_init: &[u8]) -> Option<HashAlg> {
+    let mut input = client_kex_init.get(17..).unwrap_or_default();
+    let _methods = PeerNames::read(&mut input).ok()?;
+    let names = PeerNames::read(&mut input).ok()?;
+    [
+        ("rsa-sha2-512", HashAlg::Sha512),
+        ("rsa-sha2-256", HashAlg::Sha256),
+    ]
+    .into_iter()
+    .find(|(name, _)| {
+        names.contains(name) || names.contains(&format!("{name}-cert-v01@openssh.com"))
+    })
+    .map(|(_, hash)| hash)
 }
 
 /// The signature that proves `key`, over the key as this side encodes it.
@@ -2874,6 +2899,55 @@ mod tests {
         request
     }
 
+    /// What russh refuses itself, the handler learns about.
+    #[tokio::test]
+    async fn the_handler_learns_of_a_proof_russh_refuses() {
+        #[derive(Default)]
+        struct Refused(Vec<(HostKeysProveRefusal, usize, usize)>);
+
+        impl Handler for Refused {
+            type Error = Error;
+
+            async fn host_keys_prove_refused(
+                &mut self,
+                reason: HostKeysProveRefusal,
+                keys: usize,
+                len: usize,
+                _: &mut Session,
+            ) -> Result<(), Error> {
+                self.0.push((reason, keys, len));
+                Ok(())
+            }
+        }
+
+        let key = || PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let (ours, other) = (key(), key());
+        let mut session = test_auth_session();
+        Arc::get_mut(&mut session.common.config).unwrap().keys = vec![ours.clone()];
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let mut handler = Refused::default();
+        let mut cut = prove_request(&[&ours, &ours]);
+        cut.pop();
+        let mut longer = prove_request(&[&ours]);
+        let blob = longer.len() - 51; // the key, behind its length
+        longer[blob - 1] += 1;
+        longer.push(0);
+        for request in [cut, prove_request(&[&ours, &other]), longer, prove_request(&[&ours])] {
+            session.process_packet(&mut handler, &request).await.unwrap();
+        }
+        assert_eq!(
+            handler.0,
+            [
+                (HostKeysProveRefusal::Malformed, 1, 109),
+                (HostKeysProveRefusal::UnknownKey, 1, 110),
+                (HostKeysProveRefusal::Malformed, 0, 56),
+            ]
+        );
+        let replies: Vec<u8> = take_replies(&mut session).iter().map(|r| r[0]).collect();
+        let failure = msg::REQUEST_FAILURE;
+        assert_eq!(replies, [failure, failure, failure, msg::REQUEST_SUCCESS]);
+    }
+
     /// The proofs of a key whose signatures do not vary are computed once
     /// for the connection, however often the client names the key, and the
     /// handler learns which signatures a request costs.
@@ -2980,6 +3054,7 @@ mod tests {
             pending_limit: 0,
             rekey_started: None,
             host_key_proofs: Default::default(),
+            proof_hash_named: None,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -4404,19 +4479,25 @@ impl Session {
                     }
                     "hostkeys-prove-00@openssh.com" => {
                         let config = self.common.config.clone();
-                        let requested = match hostkeys_requested(&config.keys, r) {
-                            Ok(requested) => requested,
-                            Err(e) => {
-                                debug!("refusing hostkeys-prove-00@openssh.com: {e:?}");
-                                self.request_failure();
-                                return Ok(());
-                            }
-                        };
+                        let len = r.remaining_len();
+                        let (requested, read) = hostkeys_requested(&config.keys, r);
+                        if let Err(reason) = read {
+                            debug!("refusing hostkeys-prove-00@openssh.com: {reason:?}");
+                            handler
+                                .host_keys_prove_refused(reason, requested.len(), len, self)
+                                .await?;
+                            self.request_failure();
+                            return Ok(());
+                        }
                         // Without a reply nobody sees a proof: none is
                         // computed.
                         let replies = self.common.wants_reply;
                         let hash = match self.common.encrypted {
-                            Some(ref enc) => proof_hash(&enc.host_key_algorithm),
+                            Some(ref enc) => match enc.host_key_algorithm {
+                                Algorithm::Rsa { hash } => hash,
+                                _ if config.openssh_connection => self.proof_hash_named,
+                                _ => Some(HashAlg::Sha512),
+                            },
                             None => return Ok(()),
                         };
                         let mut made: std::collections::HashSet<usize> = self
@@ -4458,6 +4539,10 @@ impl Session {
                             }
                             Err(e) => {
                                 warn!("refusing hostkeys-prove-00@openssh.com: {e:?}");
+                                let reason = HostKeysProveRefusal::Signature;
+                                handler
+                                    .host_keys_prove_refused(reason, requested.len(), len, self)
+                                    .await?;
                                 self.request_failure();
                             }
                         }

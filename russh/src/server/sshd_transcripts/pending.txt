@@ -118,17 +118,6 @@ order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
-prove RSA, SHA-256 named
-prove RSA, a certificate with SHA-256 named
-prove RSA, neither hash named
-prove ecdsa, a byte behind the key
-prove ecdsa, four times
-prove rsa-sha2-256, a byte behind the key
-prove rsa-sha2-256, four times
-prove rsa-sha2-512, a byte behind the key
-prove rsa-sha2-512, four times
-prove ssh-ed25519, a byte behind the key
-prove ssh-ed25519, four times
 re-key, to zlib
 request, auth-agent-req, a byte behind it, after a program
 request, auth-agent-req, a byte behind it, to a program
