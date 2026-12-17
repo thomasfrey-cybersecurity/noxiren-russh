@@ -65,6 +65,8 @@ pub(crate) struct Encrypted {
     /// leaves channel data in the channel's pending data: `usize::MAX`
     /// unless the side sets one (the server, [`MAX_HELD_OUTPUT`]).
     pub output_limit: usize,
+    /// The channel whose output goes first ([`Self::send_output`]).
+    pub next_turn: ChannelId,
 }
 
 /// How many bytes of connection layer messages, as they go on the wire, a
@@ -310,6 +312,7 @@ impl<C> CommonSession<C> {
             received_extensions: Vec::new(),
             extension_info_awaiters: HashMap::new(),
             output_limit: usize::MAX,
+            next_turn: ChannelId(0),
         });
         self.remote_to_local = newkeys.opening_key;
         self.strict_kex = strict_kex;
@@ -1387,6 +1390,7 @@ mod tests {
             received_extensions: Vec::new(),
             extension_info_awaiters: HashMap::new(),
             output_limit: usize::MAX,
+            next_turn: ChannelId(0),
         }
     }
 

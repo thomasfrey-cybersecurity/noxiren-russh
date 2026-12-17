@@ -1032,10 +1032,10 @@ impl Session {
                         }
                         reading.set(start_reading(stream_read, buffer, opening_cipher));
                         if !goes_on
- || self.common.disconnected
- || round >= MAX_ROUND
- || self.common.output_full()
- {
+                            || self.common.disconnected
+                            || round >= MAX_ROUND
+                            || self.common.output_full()
+                        {
                             break;
                         }
                         self.flush()?;
@@ -1051,7 +1051,8 @@ impl Session {
                         }
                     }
                 }
-                () = std::future::ready(()), if more_to_send => {}
+                // Other tasks of the thread have their turn, too.
+                () = tokio::task::yield_now(), if more_to_send => {}
                 Some(message) = self.disconnect_receiver.recv(), if self.leaving.is_none() => {
                     self.leaving = Some(Leaving::new(message, &self.receiver));
                 }
@@ -1449,7 +1450,7 @@ impl Session {
                 if is_rekeying {
                     return Ok(0);
                 }
-                return enc.send_output_of(&mut common.packet_writer, &[channel]);
+                return enc.send_output_of(&mut common.packet_writer, channel);
             }
             enc.flush_pending_with_writer(&mut common.packet_writer, channel, is_rekeying)
         } else {
@@ -1854,7 +1855,7 @@ impl Session {
             && openssh
             && !held
         {
-            enc.send_output_of(&mut self.common.packet_writer, &[id])?;
+            enc.send_output_of(&mut self.common.packet_writer, id)?;
         }
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get_mut(&id)
@@ -2287,6 +2288,7 @@ pub(crate) mod tests {
                     received_extensions: Vec::new(),
                     extension_info_awaiters: HashMap::new(),
                     output_limit: usize::MAX,
+                    next_turn: ChannelId(0),
                 }),
                 auth_method: None,
                 auth_attempts: 0,

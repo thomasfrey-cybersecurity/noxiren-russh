@@ -935,6 +935,83 @@ async fn a_channel_that_is_to_be_closed_does_not_hold_up_the_session() {
     }
 }
 
+/// A session with `channels` channels, each with `len` bytes of output for a
+/// window of `window`.
+fn session_with_output(channels: u32, window: u32, len: usize) -> Session {
+    let mut session = authenticated_session();
+    Arc::get_mut(&mut session.common.config).unwrap().openssh_connection = true;
+    let rooms = session.sender.rooms.clone();
+    let enc = session.common.encrypted.as_mut().unwrap();
+    enc.output_limit = crate::session::MAX_HELD_OUTPUT;
+    for _ in 0..channels {
+        let id = enc.new_channel(0, 32768);
+        let channel = enc.channels.get_mut(&id).unwrap();
+        channel.confirmed = true;
+        channel.recipient_window_size = window;
+        channel.recipient_maximum_packet_size = 32768;
+        rooms.give(id, channel);
+        enc.push_output(id, None, vec![b'x'; len].into(), None);
+    }
+    session
+}
+
+/// What goes out in one go is limited before it is compressed, too: the rest
+/// waits until the session looked at what else there is to do.
+#[cfg(feature = "flate2")]
+#[tokio::test]
+async fn compressed_output_goes_out_in_portions() {
+    const LEN: usize = 60_000;
+    let mut session = session_with_output(10, u32::MAX, LEN);
+    let writer = &mut session.common.packet_writer;
+    writer.start_compression(&crate::compression::Compression::Zlib);
+    let enc = session.common.encrypted.as_mut().unwrap();
+    let mut sent = Vec::new();
+    while enc.channels.values().any(|channel| channel.has_sendable_output()) {
+        sent.push(enc.send_output(writer).unwrap());
+    }
+    let most = crate::session::MAX_HELD_OUTPUT + 32768;
+    assert!(sent.iter().all(|sent| (1..=most).contains(sent)), "{sent:?}");
+    assert_eq!(sent.iter().sum::<usize>(), 10 * LEN);
+}
+
+/// A channel whose window is shut has one turn, however often the others
+/// send something meanwhile.
+#[tokio::test]
+async fn a_shut_window_takes_one_turn() {
+    let mut session = session_with_output(1, u32::MAX, 60_000);
+    let writer = &mut session.common.packet_writer;
+    let enc = session.common.encrypted.as_mut().unwrap();
+    let id = *enc.channels.keys().next().unwrap();
+    enc.channels.get_mut(&id).unwrap().recipient_maximum_packet_size = 1000;
+    let shut = session_with_output(1, 0, 10).common.encrypted.unwrap().channels;
+    for channel in shut.into_values() {
+        enc.channels.insert(ChannelId(7), channel);
+    }
+    assert_eq!(enc.send_output(writer).unwrap(), 60_000);
+    let turns = |id| enc.channels[&id].output.as_ref().unwrap().turns;
+    assert_eq!(turns(id), 61);
+    assert_eq!(turns(ChannelId(7)), 1);
+}
+
+/// Channels that always have more to send leave the others their turn.
+#[tokio::test]
+async fn busy_channels_do_not_starve_the_others() {
+    let mut session = session_with_output(10, u32::MAX, 60_000);
+    let writer = &mut session.common.packet_writer;
+    let enc = session.common.encrypted.as_mut().unwrap();
+    for _ in 0..10 {
+        enc.send_output(writer).unwrap();
+        writer.buffer().buffer.clear();
+        let mut ids: Vec<ChannelId> = enc.channels.keys().copied().collect();
+        ids.sort_unstable();
+        for id in &ids[..6] {
+            enc.push_output(*id, None, vec![b'x'; 60_000].into(), None);
+        }
+    }
+    let mut waits = enc.channels.values().filter(|channel| channel.has_pending_data());
+    assert_eq!(waits.by_ref().count(), 6);
+}
+
 /// What is written at once waits for room like what is written bit by bit.
 #[tokio::test]
 async fn a_large_write_waits_for_its_room() {

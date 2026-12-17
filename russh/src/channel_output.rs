@@ -154,6 +154,9 @@ pub(crate) struct Output {
     shut: bool,
     eof_sent: bool,
     room: Arc<Semaphore>,
+    /// How many turns the channel had.
+    #[cfg(test)]
+    pub(crate) turns: usize,
 }
 
 impl Output {
@@ -163,6 +166,8 @@ impl Output {
             shut: false,
             eof_sent: false,
             room: Arc::new(Semaphore::new(ROOM)),
+            #[cfg(test)]
+            turns: 0,
         }
     }
 
@@ -264,19 +269,20 @@ impl ChannelParams {
 
     /// Send a packet of each stream, and what follows the last. Returns how
     /// much data was sent.
-    fn take_turn(&mut self, writer: &mut PacketWriter, limit: usize) -> Result<usize, Error> {
+    fn take_turn(&mut self, writer: &mut PacketWriter) -> Result<usize, Error> {
         let Some(output) = &mut self.output else {
             return Ok(0);
         };
+        #[cfg(test)]
+        {
+            output.turns += 1;
+        }
         let mut sent = 0;
         for stream in &mut output.streams {
             let size = (self.recipient_window_size.min(self.recipient_maximum_packet_size) as usize)
                 .min(stream.waiting.len);
             if size == 0 {
                 continue;
-            }
-            if writer.buffered() >= limit {
-                return Ok(sent);
             }
             let packet = 1 + 4 + 4 + 4 + size;
             writer.reserve_cleartext_packet_output(packet, 1, usize::MAX);
@@ -347,7 +353,8 @@ impl Encrypted {
     }
 
     /// Give every channel its turn, in the order of their numbers, until
-    /// nothing more goes out or `writer` holds `output_limit` bytes.
+    /// nothing more goes out or as much did as [`Self::output_limit`] allows
+    /// at once. The next call goes on where this one ended.
     pub(crate) fn send_output(&mut self, writer: &mut PacketWriter) -> Result<usize, Error> {
         let mut waiting: Vec<ChannelId> = self
             .channels
@@ -356,35 +363,56 @@ impl Encrypted {
             .map(|(id, _)| *id)
             .collect();
         waiting.sort_unstable();
-        self.send_output_of(writer, &waiting)
+        let from = waiting.partition_point(|id| *id < self.next_turn);
+        let rest = waiting.split_off(from);
+        let (sent, next) = self.send_in_rounds(writer, rest, waiting)?;
+        self.next_turn = next.unwrap_or(ChannelId(0));
+        Ok(sent)
     }
 
-    /// As [`Self::send_output`], for the channels `ids`. Returns how much data
-    /// was sent.
+    /// As [`Self::send_output`], for the channel `id` only. Returns how much
+    /// data was sent.
     pub(crate) fn send_output_of(
         &mut self,
         writer: &mut PacketWriter,
-        ids: &[ChannelId],
+        id: ChannelId,
     ) -> Result<usize, Error> {
+        Ok(self.send_in_rounds(writer, vec![id], Vec::new())?.0)
+    }
+
+    /// Give the channels of `round` a turn, then those of `next` and those
+    /// that sent something, and so on. Returns how much data was sent, and
+    /// the channel whose turn it was when that was enough.
+    fn send_in_rounds(
+        &mut self,
+        writer: &mut PacketWriter,
+        mut round: Vec<ChannelId>,
+        mut next: Vec<ChannelId>,
+    ) -> Result<(usize, Option<ChannelId>), Error> {
         // What waits in `write` goes first.
         self.seal_waiting(writer)?;
         let mut total = 0;
-        loop {
-            let mut sent = 0;
-            for id in ids {
-                let Some(channel) = self.channels.get_mut(id) else {
+        while !round.is_empty() || !next.is_empty() {
+            for id in round {
+                let Some(channel) = self.channels.get_mut(&id) else {
                     continue;
                 };
-                sent += channel.take_turn(writer, self.output_limit)?;
+                // What is compressed counts with the work it makes, too.
+                let held = writer.buffered().max(total);
+                if held >= self.output_limit && channel.has_sendable_output() {
+                    return Ok((total, Some(id)));
+                }
+                let sent = channel.take_turn(writer)?;
+                total += sent;
                 if channel.local_close_sent && channel.peer_close_received {
-                    self.channels.remove(id);
+                    self.channels.remove(&id);
+                } else if sent > 0 {
+                    next.push(id);
                 }
             }
-            total += sent;
-            if sent == 0 {
-                return Ok(total);
-            }
+            round = std::mem::take(&mut next);
         }
+        Ok((total, None))
     }
 
     /// The client reads no more data from the channel. An end of file that
