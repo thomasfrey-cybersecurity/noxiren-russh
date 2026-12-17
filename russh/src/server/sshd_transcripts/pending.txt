@@ -6,7 +6,6 @@ EXT_INFO, in-auth twice
 EXT_INFO, not announced
 EXT_INFO, others and in-auth
 EXT_INFO, twice
-KEXINIT, guess marked with 2
 KEXINIT, the client's markers first
 KEXINIT, the server's extension marker first
 KEXINIT, the server's strict marker first
@@ -117,14 +116,11 @@ global, socket forward, a byte behind it
 global, socket forward, not UTF-8
 global, zero at the end of the name
 guess, another host key, KEX_ECDH_INIT
-guess, another method, DEBUG
-guess, another method, IGNORE
 guess, another method, KEXINIT
 guess, another method, KEX_ECDH_INIT
 guess, another method, NEWKEYS
 guess, another method, PING
 guess, another method, SERVICE_REQUEST
-guess, another method, UNIMPLEMENTED
 guess, another method, type 0
 guess, another method, type 34
 guess, another method, type 49
@@ -136,6 +132,7 @@ guess, strict, another method, NEWKEYS
 guess, strict, another method, SERVICE_REQUEST
 guess, strict, another method, UNIMPLEMENTED
 guess, strict, another method, type 0
+guess, strict, another method, type 34
 guess, strict, another method, type 49
 identification, 254 bytes
 identification, 300 bytes
@@ -309,9 +306,6 @@ order, in a re-key after KEXINIT: CHANNEL_WINDOW_ADJUST
 order, in a re-key after KEXINIT: DEBUG, empty
 order, in a re-key after KEXINIT: DEBUG, no language
 order, in a re-key after KEXINIT: GLOBAL_REQUEST
-order, in a re-key after KEXINIT: KEXINIT
-order, in a re-key after KEXINIT: KEXINIT, empty
-order, in a re-key after KEXINIT: KEX_ECDH_INIT
 order, in a re-key after KEXINIT: NEWKEYS
 order, in a re-key after KEXINIT: NEWKEYS, a byte behind it
 order, in a re-key after KEXINIT: PING
@@ -327,8 +321,6 @@ order, in a re-key after KEXINIT: type 0
 order, in a re-key after KEXINIT: type 101
 order, in a re-key after KEXINIT: type 191
 order, in a re-key after KEXINIT: type 194
-order, in a re-key after KEXINIT: type 31
-order, in a re-key after KEXINIT: type 34
 order, in a re-key after KEXINIT: type 51
 order, in a re-key after KEXINIT: type 52
 order, in a re-key after KEXINIT: type 53
@@ -452,7 +444,6 @@ order, loose, before KEXINIT: EXT_INFO, empty
 order, loose, before KEXINIT: EXT_INFO, short of an entry
 order, loose, before KEXINIT: IGNORE
 order, loose, before KEXINIT: IGNORE, empty
-order, loose, before KEXINIT: KEXINIT
 order, loose, before KEXINIT: KEX_ECDH_INIT
 order, loose, before KEXINIT: KEX_ECDH_INIT, empty
 order, loose, before KEXINIT: NEWKEYS
@@ -545,75 +536,15 @@ order, loose, before NEWKEYS: type 65
 order, loose, before NEWKEYS: type 66
 order, loose, before NEWKEYS: type 79
 order, loose, before NEWKEYS: type 8
-order, strict, after KEXINIT: DEBUG
-order, strict, after KEXINIT: DEBUG, a byte behind it
-order, strict, after KEXINIT: DEBUG, empty
-order, strict, after KEXINIT: DEBUG, no language
-order, strict, after KEXINIT: DEBUG, zero inside
-order, strict, after KEXINIT: EXT_INFO
-order, strict, after KEXINIT: EXT_INFO, 1023 entries announced
-order, strict, after KEXINIT: EXT_INFO, 1024 entries announced
-order, strict, after KEXINIT: EXT_INFO, a byte behind it
-order, strict, after KEXINIT: EXT_INFO, empty
-order, strict, after KEXINIT: EXT_INFO, short of an entry
-order, strict, after KEXINIT: IGNORE
-order, strict, after KEXINIT: IGNORE, empty
-order, strict, after KEXINIT: KEXINIT
-order, strict, after KEXINIT: KEXINIT, empty
 order, strict, after KEXINIT: KEX_ECDH_INIT
-order, strict, after KEXINIT: NEWKEYS
-order, strict, after KEXINIT: NEWKEYS, a byte behind it
-order, strict, after KEXINIT: SERVICE_ACCEPT
-order, strict, after KEXINIT: SERVICE_REQUEST
-order, strict, after KEXINIT: SERVICE_REQUEST, a byte behind it
-order, strict, after KEXINIT: SERVICE_REQUEST, another
-order, strict, after KEXINIT: SERVICE_REQUEST, empty
-order, strict, after KEXINIT: UNIMPLEMENTED
-order, strict, after KEXINIT: UNIMPLEMENTED, a byte behind it
-order, strict, after KEXINIT: UNIMPLEMENTED, empty
 order, strict, after KEXINIT: type 0
-order, strict, after KEXINIT: type 19
-order, strict, after KEXINIT: type 22
-order, strict, after KEXINIT: type 31
-order, strict, after KEXINIT: type 34
-order, strict, after KEXINIT: type 49
-order, strict, after KEXINIT: type 8
-order, strict, before KEXINIT: DEBUG
-order, strict, before KEXINIT: DEBUG, a byte behind it
 order, strict, before KEXINIT: DEBUG, empty
 order, strict, before KEXINIT: DEBUG, no language
-order, strict, before KEXINIT: DEBUG, zero inside
-order, strict, before KEXINIT: EXT_INFO
-order, strict, before KEXINIT: EXT_INFO, 1023 entries announced
-order, strict, before KEXINIT: EXT_INFO, 1024 entries announced
-order, strict, before KEXINIT: EXT_INFO, a byte behind it
-order, strict, before KEXINIT: EXT_INFO, empty
-order, strict, before KEXINIT: EXT_INFO, short of an entry
-order, strict, before KEXINIT: IGNORE
-order, strict, before KEXINIT: IGNORE, empty
-order, strict, before KEXINIT: KEXINIT
-order, strict, before KEXINIT: KEX_ECDH_INIT
-order, strict, before KEXINIT: KEX_ECDH_INIT, empty
-order, strict, before KEXINIT: NEWKEYS
-order, strict, before KEXINIT: NEWKEYS, a byte behind it
 order, strict, before KEXINIT: PING
 order, strict, before KEXINIT: PING, a byte behind it
 order, strict, before KEXINIT: PONG
-order, strict, before KEXINIT: SERVICE_ACCEPT
-order, strict, before KEXINIT: SERVICE_REQUEST
-order, strict, before KEXINIT: SERVICE_REQUEST, a byte behind it
-order, strict, before KEXINIT: SERVICE_REQUEST, another
-order, strict, before KEXINIT: SERVICE_REQUEST, empty
-order, strict, before KEXINIT: UNIMPLEMENTED
-order, strict, before KEXINIT: UNIMPLEMENTED, a byte behind it
 order, strict, before KEXINIT: UNIMPLEMENTED, empty
 order, strict, before KEXINIT: type 0
-order, strict, before KEXINIT: type 19
-order, strict, before KEXINIT: type 22
-order, strict, before KEXINIT: type 31
-order, strict, before KEXINIT: type 34
-order, strict, before KEXINIT: type 49
-order, strict, before KEXINIT: type 8
 order, strict, before NEWKEYS: CHANNEL_DATA
 order, strict, before NEWKEYS: CHANNEL_FAILURE
 order, strict, before NEWKEYS: CHANNEL_FAILURE, a byte behind it

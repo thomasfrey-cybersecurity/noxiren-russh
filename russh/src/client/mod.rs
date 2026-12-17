@@ -2072,6 +2072,9 @@ async fn reply<H: Handler>(
                     }
                     session.kex = SessionKexState::InProgress(kex);
                 }
+                KexProgress::Refused(text) => {
+                    map_err!(session.common.disconnect(Disconnect::ProtocolError, text, ""))?;
+                }
                 KexProgress::Done {
                     server_host_key,
                     server_host_certificate,

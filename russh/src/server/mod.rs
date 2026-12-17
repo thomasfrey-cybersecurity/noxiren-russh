@@ -61,6 +61,7 @@ mod session;
 #[cfg(all(test, feature = "flate2"))]
 pub(crate) use self::session::tests::authenticated_session;
 pub use self::session::*;
+mod dispatch;
 mod encrypted;
 #[cfg(test)]
 mod openssh_tests;
@@ -1570,7 +1571,11 @@ pub(crate) async fn reply<H: Handler + Send>(
             SessionKexState::InProgress(ref kex) => (kex.strict_kex(), kex.guess_ignored()),
             _ => (session.common.strict_kex, false),
         };
-        if strict_kex && session.common.encrypted.is_none() {
+        if session.common.config.openssh_connection {
+            if !session.dispatch(pkt)? {
+                return Ok(());
+            }
+        } else if strict_kex && session.common.encrypted.is_none() {
             let mut seqno = pkt.seqn.0.wrapping_sub(1); // was incremented after read()
             // A wrong first_kex_packet_follows guess took sequence number 1 (and was validated as
             // the KEX packet it is): the real KEX packet and NEWKEYS follow one later.
@@ -1651,6 +1656,9 @@ pub(crate) async fn reply<H: Handler + Send>(
                         session.keys_sent(newkeys)?;
                     }
                     session.kex = SessionKexState::InProgress(kex);
+                }
+                KexProgress::Refused(text) => {
+                    map_err!(session.common.disconnect(Disconnect::ProtocolError, text, ""))?;
                 }
                 KexProgress::Done { newkeys, .. } => {
                     debug!("kex impl has completed");

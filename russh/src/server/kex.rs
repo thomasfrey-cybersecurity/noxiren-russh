@@ -103,6 +103,20 @@ impl ServerKex {
         !matches!(self.state, ServerKexState::Created)
     }
 
+    /// The message the exchange goes on with.
+    pub fn expects(&self) -> u8 {
+        match &self.state {
+            ServerKexState::Created => msg::KEXINIT,
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { .. } => msg::KEX_DH_GEX_REQUEST,
+            ServerKexState::WaitingForDhInit { kex, .. } => match kex.is_dh_gex() {
+                true => msg::KEX_DH_GEX_INIT,
+                false => msg::KEX_ECDH_INIT,
+            },
+            ServerKexState::WaitingForNewKeys { .. } => msg::NEWKEYS,
+        }
+    }
+
     pub fn strict_kex(&self) -> bool {
         match self.state {
             ServerKexState::Created => false,
@@ -170,6 +184,11 @@ impl ServerKex {
 
                 // seqno has already been incremented after read()
                 if names.strict_kex() && !self.cause.is_rekey() && input.seqn.0 != 1 {
+                    if self.config.openssh_connection {
+                        return Ok(KexProgress::Refused(
+                            "strict KEX violation: KEXINIT was not the first packet",
+                        ));
+                    }
                     return Err(strict_kex_violation(
                         msg::KEXINIT,
                         input.seqn.0.wrapping_sub(1) as usize,

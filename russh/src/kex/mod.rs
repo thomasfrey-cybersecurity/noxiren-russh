@@ -134,6 +134,8 @@ pub(crate) enum KexProgress<T> {
     NeedsReply {
         kex: T,
     },
+    /// The peer is told why the connection ends.
+    Refused(&'static str),
     Done {
         server_host_key: Option<PublicKey>,
         /// Initial key-exchange data used by OpenSSH agent session binding.

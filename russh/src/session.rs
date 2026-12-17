@@ -334,14 +334,11 @@ impl<C> CommonSession<C> {
     pub(crate) fn unimplemented(&mut self) -> Result<(), crate::Error> {
         let seqn = self.received_seqn;
         debug!("unimplemented message, seqn {seqn}");
-        if self.encrypted.is_some() {
-            self.packet_writer.write_packet(|w| {
-                msg::UNIMPLEMENTED.encode(w)?;
-                seqn.encode(w)?;
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.packet_writer.write_packet(|w| {
+            msg::UNIMPLEMENTED.encode(w)?;
+            seqn.encode(w)?;
+            Ok(())
+        })
     }
 
     /// Send a disconnect message.
