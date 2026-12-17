@@ -895,6 +895,7 @@ impl Session {
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
         let mut is_reading = None;
+        let mut peer_left = false;
 
         #[allow(clippy::panic)] // false positive in macro
         while !self.common.disconnected {
@@ -987,8 +988,8 @@ impl Session {
                     match pkt.buffer.first() {
                         None if !self.common.config.openssh_connection => (),
                         Some(&crate::msg::DISCONNECT) => {
-                            debug!("break");
-                            is_reading = Some((stream_read, buffer, opening_cipher));
+                            debug!("the client disconnects");
+                            peer_left = true;
                             break;
                         }
                         _ => {
@@ -1107,8 +1108,9 @@ impl Session {
         debug!("disconnected");
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
-        if self.common.config.openssh_connection {
-            // sshd is gone at once.
+        if peer_left || self.common.config.openssh_connection {
+            // The client accepts nothing more (RFC 4253, section 11.1) and
+            // may never close its side. sshd is gone at once in any case.
             return Ok(());
         }
         let close_timer =
@@ -2620,6 +2622,31 @@ pub(crate) mod tests {
         assert_eq!(types, [msg::KEXINIT, msg::DISCONNECT]);
         drop(peer);
         event_loop.await.unwrap().unwrap();
+    }
+
+    /// The client's DISCONNECT ends the connection, also when the client
+    /// keeps its side open behind it.
+    #[tokio::test]
+    async fn the_clients_disconnect_ends_the_connection() {
+        for openssh in [false, true] {
+            let mut session = authenticated_session();
+            Arc::get_mut(&mut session.common.config)
+                .unwrap()
+                .openssh_connection = openssh;
+            session.common.encrypted.as_mut().unwrap().decompress = Decompress::None;
+            let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+            let event_loop = tokio::spawn(session.run(SshRead::new(stream), TestHandler));
+            let mut disconnect = vec![msg::DISCONNECT];
+            11u32.encode(&mut disconnect).unwrap();
+            "bye".encode(&mut disconnect).unwrap();
+            "".encode(&mut disconnect).unwrap();
+            let mut writer = PacketWriter::clear();
+            writer.packet_raw(&disconnect).unwrap();
+            peer.write_all(&writer.buffer().buffer).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), event_loop);
+            ended.await.expect("still there").unwrap().unwrap();
+            drop(peer);
+        }
     }
 
     /// A KEXINIT the sessions of these tests have all algorithms of.
