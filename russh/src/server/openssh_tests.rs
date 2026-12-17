@@ -825,6 +825,30 @@ async fn a_stream_is_asked_before_each_message() {
     raw.silent().await;
 }
 
+/// What is written at once waits for room like what is written bit by bit.
+#[tokio::test]
+async fn a_large_write_waits_for_its_room() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    raw.exec(0).await;
+    let handle = raw.handle();
+    let data: Vec<u8> = (0..300_000u32).map(|at| (at / 7) as u8).collect();
+    let mut write = Box::pin(handle.data(ChannelId(0), data.clone()));
+    let waited = tokio::time::timeout(Duration::from_millis(200), &mut write);
+    assert!(waited.await.is_err(), "more than 64 KiB are held");
+    let read = async {
+        raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
+        let mut read = Vec::new();
+        while read.len() < data.len() {
+            read.extend_from_slice(name_of(&raw.recv().await[5..]));
+        }
+        read
+    };
+    let (written, read) = tokio::join!(write, read);
+    written.unwrap();
+    assert!(read == data);
+}
+
 /// 64 KiB of a channel's output wait for the client's window and not a byte
 /// more: what writes them waits then, and nothing else does.
 #[tokio::test]

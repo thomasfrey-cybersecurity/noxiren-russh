@@ -237,7 +237,8 @@ impl Handle {
     /// Send data to the session referenced by this handler. With
     /// [`Config::openssh_connection`] it waits while 64 KiB of the channel's
     /// output wait for the client, as a program waits for a full pipe, and
-    /// never for another channel.
+    /// never for another channel. More than that goes in portions: dropped
+    /// while it waits, it may have sent some of them.
     pub async fn data(
         &self,
         id: ChannelId,
@@ -250,16 +251,22 @@ impl Handle {
         &self,
         id: ChannelId,
         ext: Option<u32>,
-        data: bytes::Bytes,
+        mut data: bytes::Bytes,
     ) -> Result<(), bytes::Bytes> {
-        let room = self.rooms.take(id, data.len()).await;
-        self.sender
-            .send(Msg::Output { id, ext, data, room })
-            .await
-            .map_err(|e| match e.0 {
-                Msg::Output { data, .. } => data,
-                _ => unreachable!(),
-            })
+        loop {
+            let rest = data.clone();
+            let room = self.rooms.take(id, data.len()).await;
+            // What finds no room in an empty channel goes in portions.
+            let portion = room.as_ref().map_or(data.len(), Room::bytes);
+            let portion = data.split_to(portion);
+            let sent = self.sender.send(Msg::Output { id, ext, data: portion, room });
+            if sent.await.is_err() {
+                return Err(rest);
+            }
+            if data.is_empty() {
+                return Ok(());
+            }
+        }
     }
 
     /// Send extended data to the session referenced by this handler, as

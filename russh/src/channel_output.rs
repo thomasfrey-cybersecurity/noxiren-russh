@@ -9,10 +9,10 @@
 //! end of file and the close of the channel follow when the buffers are empty.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use ssh_encoding::Encode;
 use tokio::sync::Semaphore;
 
@@ -32,6 +32,11 @@ pub struct Room {
 }
 
 impl Room {
+    /// How many bytes it is for.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Give back all but `bytes`.
     fn shrink(&mut self, bytes: usize) {
         self.of.add_permits(self.bytes.saturating_sub(bytes));
@@ -45,11 +50,84 @@ impl Drop for Room {
     }
 }
 
+/// Bytes that wait, in pieces, so that they take up little more memory than
+/// they are, however they came and went.
+#[derive(Debug, Default)]
+struct Waiting {
+    pieces: VecDeque<Vec<u8>>,
+    /// How much of the first piece is gone.
+    gone: usize,
+    len: usize,
+}
+
+impl Waiting {
+    /// The most a piece holds.
+    const PIECE: usize = 2048;
+
+    fn push(&mut self, mut data: &[u8]) {
+        self.len += data.len();
+        while !data.is_empty() {
+            let piece = match self.pieces.pop_back() {
+                Some(last) if last.len() < Self::PIECE => last,
+                full => {
+                    self.pieces.extend(full);
+                    Vec::new()
+                }
+            };
+            let (now, rest) = data.split_at(data.len().min(Self::PIECE - piece.len()));
+            self.pieces.push_back(Self::with(piece, now));
+            data = rest;
+        }
+    }
+
+    /// `piece` with `data` behind it, in twice the memory at most and never
+    /// in more than a whole piece takes.
+    fn with(mut piece: Vec<u8>, data: &[u8]) -> Vec<u8> {
+        let needed = piece.len() + data.len();
+        if needed > piece.capacity() {
+            let size = needed.max(2 * piece.capacity()).min(Self::PIECE);
+            piece.reserve_exact(size - piece.len());
+        }
+        piece.extend_from_slice(data);
+        piece
+    }
+
+    /// Append the first `size` bytes to `buffer`.
+    fn copy(&self, mut size: usize, buffer: &mut Vec<u8>) {
+        let mut gone = self.gone;
+        for piece in &self.pieces {
+            let data = piece.get(gone..).unwrap_or_default();
+            let data = data.get(..size).unwrap_or(data);
+            buffer.extend_from_slice(data);
+            size -= data.len();
+            gone = 0;
+            if size == 0 {
+                return;
+            }
+        }
+    }
+
+    /// The first `size` bytes are gone.
+    fn advance(&mut self, size: usize) {
+        self.len = self.len.saturating_sub(size);
+        self.gone += size;
+        while let Some(first) = self.pieces.front().map(Vec::len)
+            && first <= self.gone
+        {
+            self.pieces.pop_front();
+            self.gone -= first;
+        }
+        if self.pieces.is_empty() {
+            *self = Self::default();
+        }
+    }
+}
+
 /// One stream of a channel: its data, or extended data of one type.
 #[derive(Debug)]
 struct Stream {
     ext: Option<u32>,
-    waiting: BytesMut,
+    waiting: Waiting,
     /// The room what waits takes up.
     room: Room,
     /// How much of what waits was sent without asking for room.
@@ -60,12 +138,9 @@ impl Stream {
     /// `size` bytes were sent.
     fn sent(&mut self, size: usize) {
         self.waiting.advance(size);
-        let left = self.waiting.len();
+        let left = self.waiting.len;
         self.unmetered = self.unmetered.min(left);
         self.room.shrink(left);
-        if left == 0 {
-            self.waiting = BytesMut::new();
-        }
     }
 }
 
@@ -108,7 +183,7 @@ impl Output {
                     place,
                     Stream {
                         ext,
-                        waiting: BytesMut::new(),
+                        waiting: Waiting::default(),
                         room: Room {
                             of: self.room.clone(),
                             bytes: 0,
@@ -122,7 +197,7 @@ impl Output {
         let Some(stream) = self.streams.get_mut(place) else {
             return;
         };
-        stream.waiting.extend_from_slice(&data);
+        stream.waiting.push(&data);
         match room {
             None => stream.unmetered += data.len(),
             Some(mut room) => stream.room.bytes += std::mem::take(&mut room.bytes),
@@ -130,7 +205,7 @@ impl Output {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.streams.iter().all(|stream| stream.waiting.is_empty())
+        self.streams.iter().all(|stream| stream.waiting.len == 0)
     }
 
     fn unmetered(&self) -> usize {
@@ -140,7 +215,7 @@ impl Output {
     /// Standard output that waits.
     fn data_len(&self) -> usize {
         let data = self.streams.iter().find(|stream| stream.ext.is_none());
-        data.map_or(0, |stream| stream.waiting.len())
+        data.map_or(0, |stream| stream.waiting.len)
     }
 }
 
@@ -196,13 +271,15 @@ impl ChannelParams {
         let mut sent = 0;
         for stream in &mut output.streams {
             let size = (self.recipient_window_size.min(self.recipient_maximum_packet_size) as usize)
-                .min(stream.waiting.len());
-            let Some(data) = stream.waiting.get(..size).filter(|data| !data.is_empty()) else {
+                .min(stream.waiting.len);
+            if size == 0 {
                 continue;
-            };
+            }
             if writer.buffered() >= limit {
                 return Ok(sent);
             }
+            let packet = 1 + 4 + 4 + 4 + size;
+            writer.reserve_cleartext_packet_output(packet, 1, usize::MAX);
             writer.write_packet(|packet| {
                 match stream.ext {
                     None => {
@@ -215,7 +292,8 @@ impl ChannelParams {
                         ext.encode(packet)?;
                     }
                 }
-                data.encode(packet)?;
+                size.encode(packet)?;
+                stream.waiting.copy(size, packet);
                 Ok(())
             })?;
             self.recipient_window_size -= size as u32;
@@ -365,6 +443,49 @@ impl ChannelParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Output {
+        /// The memory of what waits.
+        fn memory(&self) -> usize {
+            let streams = self.streams.iter().map(|stream| {
+                let pieces = &stream.waiting.pieces;
+                let bytes: usize = pieces.iter().map(Vec::capacity).sum();
+                bytes + pieces.capacity() * size_of::<Vec<u8>>()
+            });
+            streams.sum()
+        }
+    }
+
+    /// The room of a channel bounds the memory of both streams together,
+    /// whatever the sizes written and however much of each was sent before.
+    #[test]
+    fn waiting_output_takes_little_more_memory_than_its_room() {
+        const MOST: usize = ROOM + 8 * 1024;
+        for size in [1, 7, 1000, 2049, ROOM / 2] {
+            let mut output = Output::new();
+            let data: Bytes = (0..ROOM).map(|at| at as u8).collect::<Vec<u8>>().into();
+            let fill = |output: &mut Output, ext, len| {
+                for start in (0..len).step_by(size) {
+                    output.push(ext, data.slice(start..len.min(start + size)), None);
+                    assert!(output.memory() <= MOST, "{size} {}", output.memory());
+                }
+            };
+            fill(&mut output, None, ROOM);
+            // All but the last byte is sent, then the other stream fills.
+            output.streams[0].sent(ROOM - 1);
+            fill(&mut output, Some(1), ROOM - 1);
+            let mut sent = Vec::new();
+            for stream in &mut output.streams {
+                while stream.waiting.len > 0 {
+                    let size = stream.waiting.len.min(3000);
+                    stream.waiting.copy(size, &mut sent);
+                    stream.sent(size);
+                }
+            }
+            assert!(sent[0] == data[ROOM - 1] && sent[1..] == data[..ROOM - 1]);
+            assert_eq!(output.memory(), 0);
+        }
+    }
 
     /// A channel's number is used again: what was written for the channel
     /// before does not reach the next one, and its room is given back.
