@@ -52,6 +52,16 @@ impl ReadSshIdBuffer {
         None
     }
 
+    /// What was read, up to the end of the line.
+    fn first_line(&self) -> &[u8] {
+        self.buf
+            .get(..self.total)
+            .unwrap_or_default()
+            .split(|byte| matches!(byte, b'\r' | b'\n'))
+            .next()
+            .unwrap_or_default()
+    }
+
     fn discard_line(&mut self) {
         let remaining = self.total - self.bytes_read;
         self.buf.copy_within(self.bytes_read..self.total, 0);
@@ -64,6 +74,20 @@ impl std::fmt::Debug for ReadSshIdBuffer {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(fmt, "ReadSshId {:?}", self.id())
     }
+}
+
+/// Whether an identification names a version of the protocol that is neither
+/// 2.x nor 1.99.
+fn names_another_major_version(line: &[u8]) -> bool {
+    let version = || {
+        let mut parts = std::str::from_utf8(line.strip_prefix(b"SSH-")?)
+            .ok()?
+            .splitn(2, '-');
+        let (major, minor) = parts.next()?.split_once('.')?;
+        let software = parts.next()?;
+        (!software.is_empty()).then_some((major.parse::<i32>().ok()?, minor.parse::<i32>().ok()?))
+    };
+    version().is_some_and(|version| version.0 != 2 && version != (1, 99))
 }
 
 /// SshRead<R> is the same as R, plus a small buffer in the beginning to
@@ -146,6 +170,18 @@ impl<R: AsyncRead + Unpin> SshRead<R> {
 
     pub async fn read_client_ssh_id(&mut self) -> Result<&[u8], Error> {
         self.read_ssh_id_inner(false).await
+    }
+
+    /// What OpenSSH's sshd tells a client whose identification it refuses,
+    /// about the line read last.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn refusal(&self) -> &'static str {
+        let line = self.id.as_ref().map(ReadSshIdBuffer::first_line);
+        if line.is_some_and(names_another_major_version) {
+            "Protocol major versions differ."
+        } else {
+            "Invalid SSH identification string."
+        }
     }
 
     async fn read_ssh_id_inner(&mut self, allow_pre_banner_lines: bool) -> Result<&[u8], Error> {

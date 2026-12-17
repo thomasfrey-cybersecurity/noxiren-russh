@@ -143,6 +143,8 @@ pub struct Config {
     /// default.
     ///
     /// If active:
+    /// - a client whose identification is refused is told so in sshd's words
+    ///   before the connection ends;
     /// - the host keys are announced right behind `SSH_MSG_USERAUTH_SUCCESS`,
     ///   without waiting for the client;
     /// - a channel opened by the client gets the lowest number not in use,
@@ -1466,7 +1468,16 @@ where
         window_grants: server::session::WindowGrants::default(),
     };
 
-    let common = read_ssh_id(config, &mut stream).await?;
+    let openssh = config.openssh_connection;
+    let common = match read_ssh_id(config, &mut stream).await {
+        Err(Error::Version) if openssh => {
+            let text = format!("{}\r\n", stream.refusal());
+            map_err!(stream.write_all(text.as_bytes()).await)?;
+            map_err!(stream.flush().await)?;
+            return Err(Error::Version.into());
+        }
+        common => common?,
+    };
     let mut session = Session {
         target_window_size: common.config.window_size,
         common,

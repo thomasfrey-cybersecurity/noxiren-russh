@@ -247,6 +247,24 @@ mod tests {
     use super::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage};
     use crate::tests::raw_no_crypto::{channel_open_payload, encode_string, push_u32};
 
+    /// An error names the start of a long list and says what it leaves out.
+    #[test]
+    fn a_long_list_is_shown_cut() {
+        let shown = |list: &[u8]| {
+            let mut input = Vec::new();
+            encode_string(&mut input, list);
+            super::PeerNames::read(&mut input.as_slice()).unwrap().shown()
+        };
+        let name = "n".repeat(64);
+        assert_eq!(shown(name.as_bytes()), [name.clone()]);
+        assert_eq!(shown(format!("{name}n").as_bytes()), [format!("{name}...")]);
+        let sixteen = ["a"; 16];
+        assert_eq!(shown(sixteen.join(",").as_bytes()), sixteen);
+        let cut = shown(["a"; 19].join(",").as_bytes());
+        assert_eq!(cut[..16], sixteen);
+        assert_eq!(cut[16..], ["... 3 more"]);
+    }
+
     #[test]
     fn known_channel_open_with_trailing_bytes_is_rejected() {
         let mut payload = channel_open_payload(b"session");
@@ -372,9 +390,20 @@ impl<'a> PeerNames<'a> {
 
     /// Its first names as text, for an error.
     pub(crate) fn shown(self) -> Vec<String> {
-        self.names()
+        let mut shown: Vec<String> = self
+            .names()
             .take(SHOWN_NAMES)
-            .map(|name| String::from_utf8_lossy(name.get(..SHOWN_NAME_BYTES).unwrap_or(name)).into_owned())
-            .collect()
+            .map(|name| match name.get(..SHOWN_NAME_BYTES) {
+                Some(start) if start.len() < name.len() => {
+                    format!("{}...", String::from_utf8_lossy(start))
+                }
+                _ => String::from_utf8_lossy(name).into_owned(),
+            })
+            .collect();
+        let left_out = self.names().skip(SHOWN_NAMES).count();
+        if left_out > 0 {
+            shown.push(format!("... {left_out} more"));
+        }
+        shown
     }
 }

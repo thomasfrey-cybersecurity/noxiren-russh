@@ -95,7 +95,10 @@ pub enum Error {
     #[error("Unknown algorithm")]
     UnknownAlgo,
 
-    /// No common algorithm found during key exchange.
+    /// No common algorithm found during key exchange. Of a long list,
+    /// `theirs` holds the first 16 names, followed by one entry that tells
+    /// how many it leaves out ("... 3 more"); a name longer than 64 bytes is
+    /// cut there and ends in "...".
     #[error("No common {kind:?} algorithm - ours: {ours:?}, theirs: {theirs:?}")]
     NoCommonAlgo {
         kind: AlgorithmKind,
