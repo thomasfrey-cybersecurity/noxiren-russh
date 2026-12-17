@@ -200,7 +200,11 @@ pub struct Config {
     ///   are written, and one that ends the connection without a message takes
     ///   the answers with it;
     /// - the connection ends by dropping the stream, without
-    ///   `AsyncWrite::poll_shutdown`;
+    ///   `AsyncWrite::poll_shutdown`. What the client sent and nobody read
+    ///   makes that a reset: russh reads packet by packet, so that a stream
+    ///   can make the client wait before each, while sshd reads 8 KiB at a
+    ///   time behind the identification. A stream that does too ends as under
+    ///   sshd;
     /// - the application answers the client's channel opens in the handler
     ///   method, before it returns: whatever comes for the channel before the
     ///   answer is ignored. sshd ignores data for a channel still connecting,

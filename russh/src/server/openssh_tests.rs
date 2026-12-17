@@ -2,11 +2,14 @@
 //! speaks it. The expectations are sshd 10.0's answers to the same packets,
 //! recorded with a raw client.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use byteorder::{BigEndian, ByteOrder};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::*;
 use crate::tests::raw_no_crypto::{
@@ -198,9 +201,54 @@ impl Handler for Probe {
     }
 }
 
+/// The server's end of a connection, which gives no more once `left` bytes
+/// were read.
+struct Gated {
+    socket: tokio::net::TcpStream,
+    left: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for Gated {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let left = self.left.load(Ordering::SeqCst);
+        if left == 0 {
+            return Poll::Pending;
+        }
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.socket).poll_read(cx, buf);
+        let taken = buf.filled().len() - before;
+        self.left.store(left.saturating_sub(taken), Ordering::SeqCst);
+        read
+    }
+}
+
+impl AsyncWrite for Gated {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 struct Raw {
     keys: Vec<PrivateKey>,
     stream: tokio::net::TcpStream,
+    /// How many bytes the server may still read.
+    left: Arc<AtomicUsize>,
     shared: Arc<Mutex<Shared>>,
     /// What came before the expected packet and was skipped.
     host_keys: usize,
@@ -230,8 +278,11 @@ impl Raw {
         config.openssh_connection = true;
         config.manual_window = true;
         config.window_size = WINDOW_MAX;
+        // No key exchange by time.
+        config.limits.rekey_time_limit = Duration::MAX;
         let keys = config.keys.clone();
         let config = Arc::new(config);
+        let left = Arc::new(AtomicUsize::new(usize::MAX));
         let shared = Arc::new(Mutex::new(Shared::default()));
         let probe = Probe {
             shared: shared.clone(),
@@ -241,8 +292,10 @@ impl Raw {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let gate = left.clone();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
+            let socket = Gated { socket, left: gate };
             let running = run_stream(config, socket, probe).await.unwrap();
             let _ = running.await;
         });
@@ -255,6 +308,7 @@ impl Raw {
         let mut raw = Self {
             keys,
             stream,
+            left,
             shared,
             host_keys: 0,
         };
@@ -702,6 +756,21 @@ async fn what_a_client_sends_at_once_is_answered_in_rounds() {
     for ping in &pings {
         assert_eq!(raw.recv().await[1..], ping[1..]);
     }
+}
+
+/// A stream can make the client wait before each message, also where more of
+/// them came at once: none is read ahead.
+#[tokio::test]
+async fn a_stream_is_asked_before_each_message() {
+    let mut raw = Raw::connect(Options::default()).await;
+    let mut ping = vec![msg::PING];
+    encode_string(&mut ping, b"x");
+    raw.silent().await;
+    let packet = ssh_packet(&ping);
+    raw.left.store(packet.len(), Ordering::SeqCst);
+    raw.stream.write_all(&packet.repeat(3)).await.unwrap();
+    assert_eq!(raw.recv().await[0], msg::PONG);
+    raw.silent().await;
 }
 
 /// 64 KiB of a channel's output wait for the client's window and not a byte

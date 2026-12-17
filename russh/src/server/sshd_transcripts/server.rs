@@ -4,10 +4,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ssh_key::{Algorithm, EcdsaCurve, PrivateKey};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use super::probes;
@@ -140,6 +144,46 @@ fn config() -> Config {
     }
 }
 
+/// A socket read in the pieces sshd reads it in, the identification byte by
+/// byte: what is left unread where the connection ends makes that a reset.
+struct ReadAsSshd {
+    socket: BufReader<TcpStream>,
+    identified: bool,
+}
+
+impl AsyncRead for ReadAsSshd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.identified {
+            return Pin::new(&mut self.socket).poll_read(cx, buf);
+        }
+        let read = Pin::new(self.socket.get_mut()).poll_read(cx, buf);
+        self.identified = buf.filled().ends_with(b"\n");
+        read
+    }
+}
+
+impl AsyncWrite for ReadAsSshd {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 /// Serves one connection.
 pub(super) async fn start() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -147,6 +191,10 @@ pub(super) async fn start() -> SocketAddr {
     tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let config = Arc::new(config());
+        let socket = ReadAsSshd {
+            socket: BufReader::with_capacity(8192, socket),
+            identified: false,
+        };
         if let Ok(running) = run_stream(config, socket, Account::default()).await {
             let _ = running.await;
         }

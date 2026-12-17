@@ -856,9 +856,6 @@ impl Session {
         map_err!(self.common.packet_writer.flush_into(&mut stream).await)?;
 
         let (stream_read, mut stream_write) = stream.split();
-        // As sshd reads: what is left unread where the connection ends turns
-        // its end into a reset, and so into a hint.
-        let stream_read = tokio::io::BufReader::with_capacity(8192, stream_read);
         let mut buffer = SSHBuffer::new();
         if self.common.config.openssh_connection {
             buffer.max_packet_len = crate::cipher::MAXIMUM_PACKET_LEN_BASELINE;
