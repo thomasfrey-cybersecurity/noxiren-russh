@@ -993,7 +993,11 @@ pub(crate) mod raw_no_crypto {
 
     impl RawSession {
         pub(crate) async fn connect() -> Self {
-            let mut stream = Self::connect_without_kex().await;
+            Self::connect_with_config(no_crypto_server_config()).await
+        }
+
+        pub(crate) async fn connect_with_config(config: Arc<server::Config>) -> Self {
+            let mut stream = Self::connect_without_kex_with_config(config).await;
             raw_client_no_crypto_kex(&mut stream.stream).await.unwrap();
             stream
         }

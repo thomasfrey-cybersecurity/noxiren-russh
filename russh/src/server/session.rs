@@ -1504,12 +1504,13 @@ impl Session {
                         .insert(pending.sender_channel, pending.channel_ref);
                 }
                 Err(reason) => {
-                    // OpenSSH's sshd (`server_input_channel_open`) gives
-                    // every refusal the text "open failed" and an empty
-                    // language tag; a handler's own text is kept.
+                    // sshd (`server_input_channel_open`) gives every refusal
+                    // the text "open failed"; a handler's own text is kept.
+                    let openssh = self.common.config.openssh_connection;
                     let description = match &reason {
                         ChannelOpenFailure::Other { .. } => reason.description(),
-                        _ => "open failed",
+                        _ if openssh => "open failed",
+                        _ => reason.description(),
                     };
                     push_packet!(enc.write, {
                         msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write)?;

@@ -1073,12 +1073,17 @@ mod tests {
         }
     }
 
-    /// sshd 10.0p1 (`serverloop.c`, `server_input_channel_open`) refuses a
-    /// channel type it does not open for a client with one
-    /// `CHANNEL_OPEN_FAILURE`: reason 2, "open failed", an empty language
-    /// tag; before a refused `tun@openssh.com` it sends a debug message.
+    /// A channel type that is not opened for a client is refused once, with
+    /// the reason RFC 4254 has for it. sshd 10.0p1 (`serverloop.c`,
+    /// `server_input_channel_open`) gives reason 2, "open failed", and before
+    /// a refused `tun@openssh.com` it sends a debug message.
     #[tokio::test]
-    async fn a_refused_channel_type_is_answered_once_like_openssh() {
+    async fn a_refused_channel_type_is_answered_once() {
+        refused_channel_types(false).await;
+        refused_channel_types(true).await;
+    }
+
+    async fn refused_channel_types(openssh: bool) {
         use crate::tests::raw_no_crypto::{MSG_CHANNEL_OPEN, push_u32};
         for (typ, rest, debug) in [
             (
@@ -1094,7 +1099,11 @@ mod tests {
             (b"x-unknown@example.org", &[], None),
             (b"auth-agent@openssh.com", &[], None),
         ] {
-            let mut session = RawSession::connect().await;
+            let config = server::Config {
+                openssh_connection: openssh,
+                ..Arc::try_unwrap(crate::tests::raw_no_crypto::no_crypto_server_config()).unwrap()
+            };
+            let mut session = RawSession::connect_with_config(Arc::new(config)).await;
             session.auth_none().await.unwrap();
             let mut open = vec![MSG_CHANNEL_OPEN];
             encode_string(&mut open, typ);
@@ -1105,7 +1114,7 @@ mod tests {
             session.send_packet(&open).await.unwrap();
 
             let what = String::from_utf8_lossy(typ);
-            if let Some(text) = debug {
+            if let Some(text) = debug.filter(|_| openssh) {
                 let mut expected = vec![msg::DEBUG, 0];
                 encode_string(&mut expected, text);
                 encode_string(&mut expected, b"");
@@ -1119,8 +1128,12 @@ mod tests {
             }
             let mut expected = vec![msg::CHANNEL_OPEN_FAILURE];
             push_u32(&mut expected, 5);
-            push_u32(&mut expected, 2);
-            encode_string(&mut expected, b"open failed");
+            let (reason, text) = match openssh {
+                true => (2, &b"open failed"[..]),
+                false => (3, &b"Unknown channel type"[..]),
+            };
+            push_u32(&mut expected, reason);
+            encode_string(&mut expected, text);
             encode_string(&mut expected, b"");
             let mut packet = read_packet(&mut session.stream).await.unwrap();
             if packet.first() == Some(&msg::GLOBAL_REQUEST) {
@@ -4979,17 +4992,14 @@ session: matches!(msg.typ, ChannelType::Session),
                     .channel_open_direct_streamlocal(channel, &d.socket_path, reply, self)
                     .await
             }
-            // sshd opens none of these for a client: it refuses them as it
-            // refuses a type it does not know, with one CHANNEL_OPEN_FAILURE
-            // of reason 2 (`server_input_channel_open`). The reply handle
-            // sends it; written here as well, the handle's drop would send
-            // a second, on which an OpenSSH client disconnects.
+            // The reply handle sends the refusal: written here as well, its
+            // drop would send a second, on which an OpenSSH client disconnects.
             ChannelType::ForwardedStreamLocal(_) | ChannelType::AgentForward => {
                 let data = rest_of(message, r);
                 handler
                     .channel_open_refused(&msg.raw_type, data, self)
                     .await?;
-                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                reply.reject(self.refused_type()).await;
                 Ok(())
             }
             ChannelType::Unknown { typ } => {
@@ -4998,7 +5008,7 @@ session: matches!(msg.typ, ChannelType::Session),
                 handler
                     .channel_open_refused(&msg.raw_type, data, self)
                     .await?;
-                if typ == "tun@openssh.com" {
+                if self.common.config.openssh_connection && typ == "tun@openssh.com" {
                     // `server_request_tun` with `PermitTunnel no`, the
                     // default: a debug message before the refusal, and an
                     // end of the connection without the mode.
@@ -5010,9 +5020,19 @@ session: matches!(msg.typ, ChannelType::Session),
                     };
                     self.debug(false, text, "")?;
                 }
-                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                reply.reject(self.refused_type()).await;
                 Ok(())
             }
+        }
+    }
+
+    /// Why a channel of a type that is not opened for a client is refused:
+    /// sshd gives the reason of a failed connection
+    /// (`server_input_channel_open`), RFC 4254 (section 5.1) one of its own.
+    fn refused_type(&self) -> ChannelOpenFailure {
+        match self.common.config.openssh_connection {
+            true => ChannelOpenFailure::ConnectFailed,
+            false => ChannelOpenFailure::UnknownChannelType,
         }
     }
 }
