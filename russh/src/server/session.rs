@@ -32,6 +32,8 @@ pub struct Session {
     /// Bound on `pending_len` for the current key exchange, set by
     /// `begin_rekey`.
     pub(crate) pending_limit: u64,
+    /// When the current or last key re-exchange started.
+    pub(crate) rekey_started: Option<tokio::time::Instant>,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     /// Numbers of the channels the client opened and the handler has not
     /// answered yet ([`Config::openssh_connection`]).
@@ -898,6 +900,12 @@ impl Session {
                     enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
                 }
                 self.take_queued()?;
+            } else if self.common.encrypted.is_some() {
+                // What answers a channel open counts among the replies held
+                // until the key exchange is done.
+                while let Ok(msg) = self.priority_receiver.try_recv() {
+                    self.dispatch_msg(msg)?;
+                }
             }
             if self.may_leave()
                 && let Some(message) = self.leaving.as_mut().and_then(|l| l.message.take())
@@ -922,6 +930,9 @@ impl Session {
             pin!(leave_timer);
             let rekey_timer = future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
+            let rekey_timeout =
+                future_or_pending(self.rekey_deadline(), tokio::time::sleep_until);
+            pin!(rekey_timeout);
 
             tokio::select! {
                 r = &mut reading => {
@@ -1013,7 +1024,11 @@ impl Session {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
-                msg = self.priority_receiver.recv(), if !self.kex.active() => {
+                () = &mut rekey_timeout => {
+                    debug!("the client did not finish a key exchange");
+                    return Err(crate::Error::ConnectionTimeout.into());
+                }
+                msg = self.priority_receiver.recv(), if self.common.encrypted.is_some() => {
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
                         None => {
@@ -1333,6 +1348,14 @@ impl Session {
             .encrypted
             .as_ref()?
             .rekey_time_remaining(&self.common.config.limits, &self.common.packet_writer)
+    }
+
+    /// When [`Config::rekey_timeout`] ends the connection.
+    fn rekey_deadline(&self) -> Option<tokio::time::Instant> {
+        if !self.kex.active() {
+            return None;
+        }
+        self.rekey_started?.checked_add(self.common.config.rekey_timeout?)
     }
 
     pub fn flush_pending(&mut self, channel: ChannelId) -> Result<usize, Error> {
@@ -1998,7 +2021,7 @@ impl Session {
     /// `pending_limit`: its length, except that with
     /// [`Config::manual_window`] channel data counts by its payload (at least
     /// one byte), which is what the grants in `pending_limit` measure. Data
-    /// for a channel that is not open, such as one we closed while the peer's
+    /// for a channel that is not open, or that we closed while the peer's
     /// data was in flight, counts nothing: it is dropped on arrival without
     /// keeping anything. (If the channel closed after `begin_rekey`, its
     /// credit is still in `pending_limit`; that only makes the bound looser.)
@@ -2015,8 +2038,12 @@ impl Session {
             .get(1..5)
             .and_then(|id| <[u8; 4]>::try_from(id).ok())
             .is_some_and(|id| {
-                self.common
-                    .is_established_channel(ChannelId(u32::from_be_bytes(id)))
+                let id = ChannelId(u32::from_be_bytes(id));
+                self.common.encrypted.as_ref().is_some_and(|enc| {
+                    enc.channels
+                        .get(&id)
+                        .is_some_and(|channel| channel.confirmed && !channel.local_close_sent)
+                })
             });
         if !open {
             return 0;
@@ -2028,6 +2055,11 @@ impl Session {
         debug!("beginning re-key");
         self.pending_len = 0;
         self.pending_limit = self.rekey_pending_limit();
+        self.rekey_started = self
+            .common
+            .encrypted
+            .as_ref()
+            .map(|_| tokio::time::Instant::now());
         let mut kex = ServerKex::new(
             self.common.config.clone(),
             &self.common.remote_sshid,
@@ -2156,6 +2188,7 @@ mod tests {
             pending_len: 0,
             reserved_channels: Default::default(),
             pending_limit: 0,
+            rekey_started: None,
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -2460,6 +2493,98 @@ mod tests {
     }
 
     const PACKET: u32 = 32 * 1024;
+
+    /// `tun@openssh.com` as a channel open: refused with more bytes than it
+    /// has.
+    fn refused_open() -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        "tun@openssh.com".encode(&mut packet).unwrap();
+        for number in [7u32, 0, 1, 1] {
+            number.encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    /// What the server holds for a client that leaves its KEXINIT
+    /// unanswered is bounded, whatever windows its channels had.
+    #[tokio::test]
+    async fn the_replies_held_during_a_key_exchange_are_bounded() {
+        for (openssh, closed, packet) in [
+            (true, 0, refused_open()),
+            (true, 512, refused_open()),
+            (false, 0, refused_open()),
+            (false, 512, refused_open()),
+            (true, 512, none_global_request()),
+        ] {
+            let mut session = authenticated_session();
+            with_manual_window(&mut session, true);
+            allow_rekey(&mut session, crate::Limits::default());
+            Arc::get_mut(&mut session.common.config)
+                .unwrap()
+                .openssh_connection = openssh;
+            for id in 0..closed {
+                let mut channel = open_channel(id, 1 << 21, true);
+                channel.local_close_sent = true;
+                let enc = session.common.encrypted.as_mut().unwrap();
+                enc.channels.insert(ChannelId(id), channel);
+            }
+            session.begin_rekey().unwrap();
+            let (peer, stream) = tokio::io::duplex(64 * 1024);
+            let event_loop = tokio::spawn(session.run(SshRead::new(stream), TestHandler));
+            let (mut from_server, mut to_server) = tokio::io::split(peer);
+            tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                tokio::io::copy(&mut from_server, &mut sink).await
+            });
+            let mut framed = PacketWriter::clear();
+            framed.packet_raw(&packet).unwrap();
+            let framed = framed.buffer().buffer.clone();
+            let mut sent = 0;
+            while to_server.write_all(&framed).await.is_ok() {
+                sent += packet.len();
+                assert!(sent < 2 * 1024 * 1024, "{openssh} {closed}");
+            }
+            let ended = event_loop.await.unwrap();
+            assert!(matches!(ended, Err(crate::Error::Pending)), "{ended:?}");
+            assert!(sent > 64 * 1024, "{sent}");
+        }
+    }
+
+    /// A global request that is refused.
+    fn none_global_request() -> Vec<u8> {
+        let mut packet = vec![msg::GLOBAL_REQUEST];
+        "x".encode(&mut packet).unwrap();
+        packet.push(1);
+        packet
+    }
+
+    /// A client that leaves the server's KEXINIT unanswered does not keep
+    /// the connection, whatever else it sends meanwhile.
+    #[tokio::test]
+    async fn a_key_exchange_the_client_does_not_finish_ends_the_connection() {
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        Arc::get_mut(&mut session.common.config).unwrap().rekey_timeout =
+            Some(Duration::from_millis(300));
+        session.begin_rekey().unwrap();
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let event_loop = tokio::spawn(session.run(SshRead::new(stream), TestHandler));
+        let mut ignore = PacketWriter::clear();
+        ignore.packet_raw(&[msg::IGNORE; 32]).unwrap();
+        let ignore = ignore.buffer().buffer.clone();
+        let flood = async {
+            while peer.write_all(&ignore).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), flood)
+            .await
+            .expect("still connected");
+        assert!(matches!(
+            event_loop.await.unwrap(),
+            Err(crate::Error::ConnectionTimeout)
+        ));
+    }
 
     fn with_manual_window(session: &mut Session, manual_window: bool) {
         session.common.config = Arc::new(crate::server::Config {

@@ -2620,6 +2620,7 @@ mod tests {
             pending_len: 0,
             reserved_channels: Default::default(),
             pending_limit: 0,
+            rekey_started: None,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,

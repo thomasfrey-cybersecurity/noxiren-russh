@@ -89,6 +89,14 @@ pub struct Config {
     pub certificates: Vec<Certificate>,
     /// The bytes and time limits before key re-exchange.
     pub limits: Limits,
+    /// How long a key re-exchange may take, from the server's
+    /// `SSH_MSG_KEXINIT` until the client finished it: after that the
+    /// connection ends with [`Error::ConnectionTimeout`]. The client's
+    /// `SSH_MSG_KEXINIT` comes behind all it sent before, so this must leave a
+    /// slow client the time to transfer it. The first key exchange of a
+    /// connection is not limited. OpenSSH's sshd waits without a limit, as
+    /// `None` does.
+    pub rekey_timeout: Option<std::time::Duration>,
     /// The initial size of a channel (used for flow control).
     pub window_size: u32,
     /// The maximal size of a single packet.
@@ -183,6 +191,7 @@ impl Default for Config {
             channel_buffer_size: 100,
             event_buffer_size: 10,
             limits: Limits::default(),
+            rekey_timeout: Some(std::time::Duration::from_secs(300)),
             preferred: Default::default(),
             max_auth_attempts: 10,
             inactivity_timeout: Some(std::time::Duration::from_secs(600)),
@@ -213,6 +222,7 @@ impl Debug for Config {
             .field("channel_buffer_size", &self.channel_buffer_size)
             .field("event_buffer_size", &self.event_buffer_size)
             .field("limits", &self.limits)
+            .field("rekey_timeout", &self.rekey_timeout)
             .field("preferred", &self.preferred)
             .field("max_auth_attempts", &self.max_auth_attempts)
             .field("inactivity_timeout", &self.inactivity_timeout)
@@ -1454,6 +1464,7 @@ where
         pending_len: 0,
         reserved_channels: Default::default(),
         pending_limit: 0,
+        rekey_started: None,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,

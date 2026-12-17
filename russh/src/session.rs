@@ -67,6 +67,12 @@ pub(crate) struct Encrypted {
     pub output_limit: usize,
 }
 
+/// How many bytes of connection layer messages a session holds during a key
+/// exchange, which lets none of them out. A peer gets there only with
+/// requests it sent before it saw our KEXINIT, or with one it leaves
+/// unanswered.
+const MAX_HELD_REPLIES: usize = 256 * 1024;
+
 /// The output a server holds to be written before it takes more from its
 /// channels: OpenSSH's sshd polls its channels only while less than 128 KiB
 /// waits (`ssh_packet_not_very_much_data_to_write`). Without it a peer that
@@ -629,10 +635,12 @@ impl Encrypted {
         Ok(())
     }
 
-    /// The receive window currently open to the peer, summed over all channels.
+    /// The receive window currently open to the peer, summed over all
+    /// channels but those we closed, whose data is dropped.
     pub fn receive_window_total(&self) -> u64 {
         self.channels
             .values()
+            .filter(|channel| !channel.local_close_sent)
             .map(|channel| u64::from(channel.sender_window_size))
             .sum()
     }
@@ -1067,6 +1075,9 @@ impl Encrypted {
             // Only transport-layer messages may go out between KEXINIT and
             // NEWKEYS (RFC 4253 s7.1); `write` holds connection-layer ones.
             // The post-kex flush drains them.
+            if self.write.len() > MAX_HELD_REPLIES {
+                return Err(crate::Error::Pending);
+            }
             return Ok(false);
         }
 
