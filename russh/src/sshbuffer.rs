@@ -105,6 +105,29 @@ fn reserve_cleartext_packet_output_reserves_output_capacity() {
     assert!(writer.write_buffer.buffer.is_empty());
 }
 
+#[tokio::test]
+async fn buffers_that_grew_are_given_back_once_empty() {
+    let mut writers = vec![PacketWriter::clear()];
+    #[cfg(feature = "flate2")]
+    writers.push(PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress()));
+    for mut writer in writers {
+        let write = |writer: &mut PacketWriter, len: usize| {
+            let packet = |buf: &mut Vec<u8>| {
+                // Random, so that it stays as large compressed.
+                let start = buf.len();
+                buf.resize(start + len, 0);
+                rand::Rng::fill_bytes(&mut rand::rng(), &mut buf[start..]);
+                Ok(())
+            };
+            writer.write_packet(packet).unwrap();
+        };
+        write(&mut writer, 200 * 1024);
+        assert!(writer.packet_buffer.capacity() <= KEPT);
+        writer.flush_into(&mut tokio::io::sink()).await.unwrap();
+        assert!(writer.write_buffer.buffer.capacity() <= KEPT);
+    }
+}
+
 #[cfg(feature = "flate2")]
 #[test]
 fn reserve_cleartext_packet_output_ignores_compressed_writer() {
@@ -395,6 +418,18 @@ impl PacketBytesWriter {
     }
 }
 
+/// The most memory a buffer of a connection keeps once it is empty.
+pub(crate) const KEPT: usize = 64 * 1024;
+
+/// Empty `buffer`, and give its memory back if it grew past [`KEPT`].
+pub(crate) fn empty(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > KEPT {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+}
+
 /// Incoming SSH packet after decryption and optional decompression.
 /// Uses Vec<u8> (not CryptoVec/mlocked) because incoming network data is not secret.
 #[derive(Debug)]
@@ -560,8 +595,9 @@ impl PacketWriter {
         if matches!(&self.compress, Compress::None) {
             return self.write_packet_in_place(f);
         }
-        let buf = self.prepare_packet(f)?;
+        let mut buf = self.prepare_packet(f)?;
         let result = self.packet_raw(&buf);
+        empty(&mut buf);
         self.packet_buffer = buf;
         result
     }
@@ -692,7 +728,7 @@ impl PacketWriter {
         if !self.write_buffer.buffer.is_empty() {
             w.write_all(&self.write_buffer.buffer).await?;
             w.flush().await?;
-            self.write_buffer.buffer.clear();
+            empty(&mut self.write_buffer.buffer);
         }
         Ok(())
     }

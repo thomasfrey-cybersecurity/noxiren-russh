@@ -1140,7 +1140,7 @@ impl Encrypted {
             self.write_cursor += 4 + len
         }
         self.write_cursor = 0;
-        self.write.clear();
+        crate::sshbuffer::empty(&mut self.write);
         Ok(())
     }
 
