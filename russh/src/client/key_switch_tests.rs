@@ -86,12 +86,6 @@ impl SealingKey for RecordingKey {
     }
 }
 
-#[cfg(all(
-    feature = "cipher-aes-ctr",
-    feature = "cipher-aes-gcm",
-    feature = "flate2",
-    feature = "mac-umac"
-))]
 mod tests {
     use std::borrow::Cow;
     use std::collections::HashSet;
@@ -299,7 +293,7 @@ mod tests {
         }
     }
 
-    /// The ciphers, each with one MAC of every family, or with all of one.
+    /// The ciphers there are, those without a tag of their own with every MAC.
     fn suites() -> Vec<(cipher::Name, mac::Name)> {
         let mut suites = Vec::new();
         for cipher in cipher::ALL_CIPHERS {
@@ -403,7 +397,9 @@ mod tests {
     /// The check above notices a nonce a cipher repeats.
     #[test]
     fn a_repeated_nonce_is_noticed() {
-        for cipher in [cipher::AES_256_CTR, cipher::AES_256_GCM, cipher::CHACHA20_POLY1305] {
+        let ciphers: HashSet<_> = suites().into_iter().map(|(cipher, _)| cipher).collect();
+        assert!(!ciphers.is_empty());
+        for cipher in ciphers {
             let record = Record::default();
             RECORD.with(|slot| *slot.borrow_mut() = Some(record.clone()));
             let cipher = *cipher::CIPHERS.get(&cipher).unwrap();
@@ -482,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn no_key_seals_twice_with_one_nonce() {
         let suites = suites();
-        assert!(suites.len() > 20);
+        assert!(!suites.is_empty());
         for (at, (cipher, mac)) in suites.into_iter().enumerate() {
             for strict in [true, false] {
                 let delayed = (at % 2 == 0) == strict;
@@ -490,10 +486,10 @@ mod tests {
                     &Preferred {
                         cipher: Cow::Owned(vec![cipher]),
                         mac: Cow::Owned(vec![mac]),
-                        compression: Cow::Borrowed(if delayed {
-                            &[compression::ZLIB_LEGACY]
-                        } else {
-                            &[compression::NONE]
+                        compression: Cow::Borrowed(match delayed {
+                            #[cfg(feature = "flate2")]
+                            true => &[compression::ZLIB_LEGACY],
+                            _ => &[compression::NONE],
                         }),
                         ..one_suite()
                     },

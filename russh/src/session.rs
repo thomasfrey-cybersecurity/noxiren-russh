@@ -2028,9 +2028,11 @@ mod tests {
         for cipher in crate::cipher::CIPHERS.values() {
             for mac in [mac::HMAC_SHA512, mac::HMAC_SHA512_ETM] {
                 let mac = &mac::MACS[&mac];
-                let mut compressions = vec![crate::compression::Compression::None];
-                #[cfg(feature = "flate2")]
-                compressions.push(crate::compression::Compression::Zlib);
+                let compressions = [
+                    crate::compression::Compression::None,
+                    #[cfg(feature = "flate2")]
+                    crate::compression::Compression::Zlib,
+                ];
                 for (compression, as_openssh) in
                     compressions.iter().flat_map(|c| [(c, false), (c, true)])
                 {

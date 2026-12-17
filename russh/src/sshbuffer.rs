@@ -107,10 +107,11 @@ fn reserve_cleartext_packet_output_reserves_output_capacity() {
 
 #[tokio::test]
 async fn buffers_that_grew_are_given_back_once_empty() {
-    let mut writers = vec![PacketWriter::clear()];
-    #[cfg(feature = "flate2")]
-    writers.push(PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress()));
-    for mut writer in writers {
+    for mut writer in [
+        PacketWriter::clear(),
+        #[cfg(feature = "flate2")]
+        PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress()),
+    ] {
         let write = |writer: &mut PacketWriter, len: usize| {
             let packet = |buf: &mut Vec<u8>| {
                 // Random, so that it stays as large compressed.
@@ -708,13 +709,7 @@ impl PacketWriter {
     }
 
     /// Lets the key in use seal `left` more packets.
-    #[cfg(all(
-        test,
-        feature = "cipher-aes-ctr",
-        feature = "cipher-aes-gcm",
-        feature = "flate2",
-        feature = "mac-umac"
-    ))]
+    #[cfg(test)]
     pub(crate) fn wear_out_key(&mut self, left: u32) {
         self.sealed = u32::MAX - left;
     }

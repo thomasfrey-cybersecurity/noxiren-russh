@@ -58,13 +58,7 @@ use crate::*;
 
 mod kex;
 mod session;
-#[cfg(all(
-    test,
-    feature = "cipher-aes-ctr",
-    feature = "cipher-aes-gcm",
-    feature = "flate2",
-    feature = "mac-umac"
-))]
+#[cfg(test)]
 pub(crate) use self::session::tests::authenticated_session;
 pub use self::session::*;
 mod compat;

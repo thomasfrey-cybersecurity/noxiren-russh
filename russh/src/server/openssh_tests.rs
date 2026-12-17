@@ -762,16 +762,14 @@ async fn what_a_client_sends_at_once_is_answered_in_rounds() {
 }
 
 /// What is held is written before an answer that goes past the limit with it.
-#[cfg(feature = "flate2")]
 #[tokio::test]
 async fn a_large_ping_is_answered_apart_from_what_is_held() {
     const LARGE: usize = 250_000;
-    let mut session = super::session::tests::authenticated_session();
+    let mut session = authenticated_session();
     let config = Arc::get_mut(&mut session.common.config).unwrap();
     config.openssh_connection = true;
     let enc = session.common.encrypted.as_mut().unwrap();
     enc.output_limit = crate::session::MAX_HELD_OUTPUT;
-    enc.decompress = crate::compression::Decompress::None;
     // All of it is there when the server starts.
     let (mut peer, socket) = tokio::io::duplex(1 << 20);
     for len in [40_000, 40_000, 40_000, LARGE] {
@@ -794,11 +792,10 @@ async fn a_large_ping_is_answered_apart_from_what_is_held() {
 }
 
 /// The answer to a PING is held once, in no more memory than it needs.
-#[cfg(feature = "flate2")]
 #[tokio::test]
 async fn a_large_ping_is_answered_without_a_copy() {
     const LARGE: usize = 250_000;
-    let mut session = super::session::tests::authenticated_session();
+    let mut session = authenticated_session();
     Arc::get_mut(&mut session.common.config).unwrap().openssh_connection = true;
     let mut ping = vec![msg::PING];
     encode_string(&mut ping, &vec![b'x'; LARGE]);

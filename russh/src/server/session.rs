@@ -2188,9 +2188,10 @@ fn rekey_pending_bound(window_size: u32, granted: u64) -> u64 {
     u64::from(window_size).max(granted).saturating_mul(2)
 }
 
-#[cfg(all(test, feature = "flate2"))]
+#[cfg(test)]
 pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
+    #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
     use std::sync::Arc;
@@ -2198,11 +2199,16 @@ pub(crate) mod tests {
     use ssh_encoding::Encode;
 
     use super::*;
+    #[cfg(feature = "flate2")]
     use crate::auth::{AuthRequest, MethodSet};
-    use crate::compression::{Compress, Compression, Decompress};
+    #[cfg(feature = "flate2")]
+    use crate::compression::Compress;
+    use crate::compression::{Compression, Decompress};
     use crate::kex::{KEXES, NONE, SessionKexState};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
+    #[cfg(feature = "flate2")]
+    use crate::sshbuffer::IncomingSshPacket;
+    use crate::sshbuffer::{PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2211,8 +2217,10 @@ pub(crate) mod tests {
         type Error = crate::Error;
     }
 
+    #[cfg(feature = "flate2")]
     struct AcceptNoneHandler;
 
+    #[cfg(feature = "flate2")]
     impl crate::server::Handler for AcceptNoneHandler {
         type Error = crate::Error;
 
@@ -2221,6 +2229,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "flate2")]
     fn none_auth_request(user: &str) -> Vec<u8> {
         let mut packet = vec![crate::msg::USERAUTH_REQUEST];
         user.encode(&mut packet).unwrap();
@@ -2264,7 +2273,7 @@ pub(crate) mod tests {
                     last_rekey: russh_util::time::Instant::now(),
                     server_compression: Compression::None,
                     client_compression: Compression::None,
-                    decompress: Decompress::Zlib(flate2::Decompress::new(true)),
+                    decompress: Decompress::None,
                     rekey_wanted: false,
                     received_extensions: Vec::new(),
                     extension_info_awaiters: HashMap::new(),
@@ -2336,6 +2345,13 @@ pub(crate) mod tests {
         assert_eq!(handle.window_grants.lock().unwrap().get(&channel), Some(&u32::MAX));
     }
 
+    #[cfg(feature = "flate2")]
+    fn expect_compressed(session: &mut Session) {
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.decompress = Decompress::Zlib(flate2::Decompress::new(true));
+    }
+
+    #[cfg(feature = "flate2")]
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {
         let mut payload = vec![b'A'; payload_len];
         payload[0] = crate::msg::DEBUG;
@@ -2355,9 +2371,11 @@ pub(crate) mod tests {
         buffer
     }
 
+    #[cfg(feature = "flate2")]
     #[tokio::test]
     async fn compressed_debug_is_ignored_after_server_parses_it() {
         let mut session = authenticated_session();
+        expect_compressed(&mut session);
         let mut handler = TestHandler;
         let mut buffer = incoming_packet(compressed_debug_payload(200 * 1024));
         let mut pkt: IncomingSshPacket = session.maybe_decompress(&mut buffer).unwrap();
@@ -2369,9 +2387,11 @@ pub(crate) mod tests {
         assert!(!session.common.disconnected);
     }
 
+    #[cfg(feature = "flate2")]
     #[test]
     fn oversized_compressed_debug_is_rejected_before_server_ignores_it() {
         let mut session = authenticated_session();
+        expect_compressed(&mut session);
         let mut buffer = incoming_packet(compressed_debug_payload(
             crate::cipher::MAXIMUM_DECOMPRESSED_PACKET_LEN + 1024,
         ));
@@ -2382,6 +2402,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "flate2")]
     #[test]
     fn limit_triggered_rekey_waits_for_authentication() {
         let mut session = authenticated_session();
@@ -2413,6 +2434,7 @@ pub(crate) mod tests {
         ));
     }
 
+    #[cfg(feature = "flate2")]
     #[tokio::test]
     async fn auth_success_arms_the_rekey_deadline_before_the_next_packet() {
         let mut session = authenticated_session();
@@ -2456,6 +2478,7 @@ pub(crate) mod tests {
 
     /// The outcome of a key exchange in which the client offered `to_server`
     /// and `to_client` as its compression.
+    #[cfg(feature = "flate2")]
     fn exchanged(to_server: &[u8], to_client: &[u8]) -> crate::session::NewKeys {
         use std::borrow::Cow;
 
@@ -2507,6 +2530,7 @@ pub(crate) mod tests {
     }
 
     /// Whether the output and the input of a session are compressed.
+    #[cfg(feature = "flate2")]
     fn compressed(session: &mut Session) -> (bool, bool) {
         (
             matches!(&mut session.common.packet_writer.compress, Compress::Zlib(_)),
@@ -2521,6 +2545,7 @@ pub(crate) mod tests {
     /// Each direction is compressed as the last key exchange negotiated it
     /// for that direction, the delayed method only for an authenticated
     /// client, and from the NEWKEYS of that direction on.
+    #[cfg(feature = "flate2")]
     #[test]
     fn a_rekey_changes_the_compression_of_each_direction() {
         let (none, delayed, zlib) = (&b"none"[..], &b"zlib@openssh.com"[..], &b"zlib"[..]);
@@ -2592,6 +2617,7 @@ pub(crate) mod tests {
 
     /// The KEXINIT that answers a client's right after the authentication is
     /// compressed as all that follows USERAUTH_SUCCESS.
+    #[cfg(feature = "flate2")]
     #[tokio::test]
     async fn a_rekey_right_after_the_authentication_is_compressed() {
         let mut session = authenticated_session();
