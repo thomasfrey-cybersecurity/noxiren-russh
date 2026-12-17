@@ -1533,8 +1533,10 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
         read.read_client_ssh_id().await?
     };
 
+    let mut packet_writer = PacketWriter::clear();
+    packet_writer.as_openssh = config.openssh_connection;
     let session = CommonSession {
-        packet_writer: PacketWriter::clear(),
+        packet_writer,
         // kex: Some(Kex::Init(kexinit)),
         auth_user: String::new(),
         auth_method: None, // Client only.
@@ -1560,22 +1562,24 @@ pub(crate) async fn reply<H: Handler + Send>(
     handler: &mut H,
     pkt: &mut IncomingSshPacket,
 ) -> Result<(), H::Error> {
+    session.common.received_seqn = pkt.seqn.0.wrapping_sub(1); // incremented after read()
+    if session.common.config.openssh_connection && !session.dispatch(pkt)? {
+        return Ok(());
+    }
     if let Some(message_type) = pkt.buffer.first() {
         debug!(
             "< msg type {message_type:?}, seqn {:?}, len {}",
             pkt.seqn.0,
             pkt.buffer.len()
         );
-        session.common.received_seqn = pkt.seqn.0.wrapping_sub(1); // incremented after read()
         let (strict_kex, guess_ignored) = match session.kex {
             SessionKexState::InProgress(ref kex) => (kex.strict_kex(), kex.guess_ignored()),
             _ => (session.common.strict_kex, false),
         };
-        if session.common.config.openssh_connection {
-            if !session.dispatch(pkt)? {
-                return Ok(());
-            }
-        } else if strict_kex && session.common.encrypted.is_none() {
+        if strict_kex
+            && session.common.encrypted.is_none()
+            && !session.common.config.openssh_connection
+        {
             let mut seqno = pkt.seqn.0.wrapping_sub(1); // was incremented after read()
             // A wrong first_kex_packet_follows guess took sequence number 1 (and was validated as
             // the KEX packet it is): the real KEX packet and NEWKEYS follow one later.
@@ -1664,7 +1668,7 @@ pub(crate) async fn reply<H: Handler + Send>(
                     session.kex = SessionKexState::InProgress(kex);
                 }
                 KexProgress::Refused(text) => {
-                    map_err!(session.common.disconnect(Disconnect::ProtocolError, text, ""))?;
+                    map_err!(session.refuse(text))?;
                 }
                 KexProgress::Done { newkeys, .. } => {
                     debug!("kex impl has completed");

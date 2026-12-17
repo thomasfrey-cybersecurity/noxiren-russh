@@ -158,7 +158,8 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
     for OpeningKey<C>
 {
     fn packet_length_to_read_for_block_length(&self) -> usize {
-        16
+        // An EtM MAC leaves the length in clear text.
+        if self.mac.is_etm() { 4 } else { 16 }
     }
 
     fn decrypt_packet_length(
@@ -166,16 +167,15 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
         _sequence_number: u32,
         encrypted_packet_length: &[u8],
     ) -> [u8; 4] {
-        let mut first_block = [0u8; 16];
-        // Fine because of self.packet_length_to_read_for_block_length()
-        #[allow(clippy::indexing_slicing)]
-        first_block.copy_from_slice(&encrypted_packet_length[..16]);
-
         if self.mac.is_etm() {
             // Fine because of self.packet_length_to_read_for_block_length()
             #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
             encrypted_packet_length[..4].try_into().unwrap()
         } else {
+            let mut first_block = [0u8; 16];
+            // Fine because of self.packet_length_to_read_for_block_length()
+            #[allow(clippy::indexing_slicing)]
+            first_block.copy_from_slice(&encrypted_packet_length[..16]);
             self.cipher.decrypt_packet_length_block(&mut first_block);
 
             // Fine because of self.packet_length_to_read_for_block_length()

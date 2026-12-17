@@ -20,12 +20,54 @@ pub(super) fn rsa_key() -> PrivateKey {
     PrivateKey::from_openssh(crate::keys::test::RSA_KEY).unwrap()
 }
 
+/// An RSA key of the size `ssh-keygen -A` makes, for these tests only.
+const RSA_HOST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+hFZoRbcv4IMQAAAAABAgME
+-----END OPENSSH PRIVATE KEY-----
+";
+
 static HOST_KEYS: LazyLock<Vec<PrivateKey>> = LazyLock::new(|| {
     let ecdsa = Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     };
     let random = |algorithm| PrivateKey::random(&mut safe_rng(), algorithm).unwrap();
-    vec![rsa_key(), random(ecdsa), random(Algorithm::Ed25519)]
+    let rsa = PrivateKey::from_openssh(RSA_HOST_KEY).unwrap();
+    vec![rsa, random(ecdsa), random(Algorithm::Ed25519)]
 });
 
 fn methods() -> MethodSet {

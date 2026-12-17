@@ -50,10 +50,15 @@ impl super::Cipher for Clear {
 }
 
 impl super::OpeningKey for Key {
+    // A block, as OpenSSH waits for it.
+    fn packet_length_to_read_for_block_length(&self) -> usize {
+        8
+    }
+
     fn decrypt_packet_length(&self, _seqn: u32, packet_length: &[u8]) -> [u8; 4] {
         // Fine because of self.packet_length_to_read_for_block_length()
         #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-        packet_length.try_into().unwrap()
+        packet_length[..4].try_into().unwrap()
     }
 
     // Cleartext packets, with their length, fill blocks of 8 bytes.

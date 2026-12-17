@@ -20,7 +20,10 @@ use aws_lc_rs::aead::chacha20_poly1305_openssh;
 #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
 use ring::aead::chacha20_poly1305_openssh;
 
+use rand::Rng;
+
 use super::super::Error;
+use crate::keys::key::safe_rng;
 use crate::mac::MacAlgorithm;
 
 pub struct SshChacha20Poly1305Cipher {}
@@ -50,16 +53,22 @@ impl super::Cipher for SshChacha20Poly1305Cipher {
         _: &[u8],
         _: &dyn MacAlgorithm,
     ) -> Box<dyn super::SealingKey + Send> {
-        Box::new(SealingKey(chacha20_poly1305_openssh::SealingKey::new(
-            #[allow(clippy::unwrap_used)]
-            k.try_into().unwrap(),
-        )))
+        Box::new(SealingKey {
+            key: chacha20_poly1305_openssh::SealingKey::new(
+                #[allow(clippy::unwrap_used)]
+                k.try_into().unwrap(),
+            ),
+            as_openssh: false,
+        })
     }
 }
 
 pub struct OpeningKey(chacha20_poly1305_openssh::OpeningKey);
 
-pub struct SealingKey(chacha20_poly1305_openssh::SealingKey);
+pub struct SealingKey {
+    key: chacha20_poly1305_openssh::SealingKey,
+    as_openssh: bool,
+}
 
 impl super::OpeningKey for OpeningKey {
     fn decrypt_packet_length(
@@ -107,7 +116,8 @@ impl super::SealingKey for SealingKey {
     fn padding_length(&self, payload: &[u8]) -> usize {
         let block_size = 8;
         let extra_len = super::PACKET_LENGTH_LEN + super::PADDING_LENGTH_LEN;
-        let padding_len = if payload.len() + extra_len <= super::MINIMUM_PACKET_LEN {
+        let short = payload.len() + extra_len <= super::MINIMUM_PACKET_LEN;
+        let padding_len = if short && !self.as_openssh {
             super::MINIMUM_PACKET_LEN - payload.len() - super::PADDING_LENGTH_LEN
         } else {
             block_size - ((super::PADDING_LENGTH_LEN + payload.len()) % block_size)
@@ -119,11 +129,19 @@ impl super::SealingKey for SealingKey {
         }
     }
 
+    fn frame_as_openssh(&mut self) {
+        self.as_openssh = true;
+    }
+
     // As explained in "SSH via CTR mode with stateful decryption" in
     // https://openvpn.net/papers/ssh-security.pdf, the padding doesn't need to
     // be random because we're doing stateful counter-mode encryption. Use
     // fixed padding to avoid PRNG overhead.
     fn fill_padding(&self, padding_out: &mut [u8]) {
+        if self.as_openssh {
+            safe_rng().fill_bytes(padding_out);
+            return;
+        }
         for padding_byte in padding_out {
             *padding_byte = 0;
         }
@@ -139,7 +157,7 @@ impl super::SealingKey for SealingKey {
         plaintext_in_ciphertext_out: &mut [u8],
         tag: &mut [u8],
     ) {
-        self.0.seal_in_place(
+        self.key.seal_in_place(
             sequence_number,
             plaintext_in_ciphertext_out,
             #[allow(clippy::unwrap_used)]

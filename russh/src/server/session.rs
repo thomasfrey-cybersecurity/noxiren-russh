@@ -872,7 +872,13 @@ impl Session {
         map_err!(self.common.packet_writer.flush_into(&mut stream).await)?;
 
         let (stream_read, mut stream_write) = stream.split();
-        let buffer = SSHBuffer::new();
+        // As sshd reads: what is left unread where the connection ends turns
+        // its end into a reset, and so into a hint.
+        let stream_read = tokio::io::BufReader::with_capacity(8192, stream_read);
+        let mut buffer = SSHBuffer::new();
+        if self.common.config.openssh_connection {
+            buffer.max_packet_len = crate::cipher::MAXIMUM_PACKET_LEN_BASELINE;
+        }
 
         // Allow handing out references to the cipher
         let mut opening_cipher = Box::new(clear::Key) as Box<dyn OpeningKey + Send>;
@@ -979,13 +985,13 @@ impl Session {
                     let mut pkt = self.maybe_decompress(&mut buffer)?;
 
                     match pkt.buffer.first() {
-                        None => (),
+                        None if !self.common.config.openssh_connection => (),
                         Some(&crate::msg::DISCONNECT) => {
                             debug!("break");
                             is_reading = Some((stream_read, buffer, opening_cipher));
                             break;
                         }
-                        Some(_) => {
+                        _ => {
                             self.common.received_data = true;
                             // TODO it'd be cleaner to just pass cipher to reply()
                             std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
@@ -1101,6 +1107,10 @@ impl Session {
         debug!("disconnected");
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
+        if self.common.config.openssh_connection {
+            // sshd is gone at once.
+            return Ok(());
+        }
         let close_timer =
             future_or_pending(self.leaving.as_ref().map(|_| CLOSE_GRACE), tokio::time::sleep);
         pin!(close_timer);

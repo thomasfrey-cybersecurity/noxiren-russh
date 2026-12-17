@@ -28,7 +28,7 @@ impl Session {
             let seqn = self.common.received_seqn;
             let text =
                 format!("strict KEX violation: unexpected packet type {message} (seqnr {seqn})");
-            self.common.disconnect(Disconnect::ProtocolError, &text, "")?;
+            self.refuse(&text)?;
             return Ok(false);
         }
         if [msg::IGNORE, msg::UNIMPLEMENTED, msg::DEBUG].contains(&message) {
@@ -39,5 +39,10 @@ impl Session {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Ends the connection, and tells the client why in sshd's words.
+    pub(super) fn refuse(&mut self, text: &str) -> Result<(), Error> {
+        self.common.disconnect(Disconnect::ProtocolError, text, "")
     }
 }

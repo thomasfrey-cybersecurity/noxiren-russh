@@ -254,6 +254,11 @@ pub(crate) trait SealingKey {
 
     fn fill_padding(&self, padding_out: &mut [u8]);
 
+    /// Pad as OpenSSH does where this library does it in another way: with
+    /// chacha20-poly1305 it adds random bytes, and no more to a short
+    /// packet than to another.
+    fn frame_as_openssh(&mut self) {}
+
     fn tag_len(&self) -> usize;
 
     fn seal(&mut self, seqn: u32, plaintext_in_ciphertext_out: &mut [u8], tag_out: &mut [u8]);
@@ -358,7 +363,7 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
             let len = cipher.decrypt_packet_length(seqn, &len);
             let len = BigEndian::read_u32(&len) as usize;
 
-            if len > MAXIMUM_PACKET_LEN {
+            if len > buffer.max_packet_len {
                 return Err(Error::PacketSize(len));
             }
 
@@ -407,11 +412,12 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
     if padding_length < MINIMUM_PADDING_LEN {
         return Err(Error::PaddingLength(padding_length));
     }
-    let plaintext_end = plaintext
+    // The padding leaves at least the byte that holds its length.
+    let payload_len = plaintext
         .len()
-        .checked_sub(padding_length)
+        .checked_sub(PADDING_LENGTH_LEN + padding_length)
         .ok_or(Error::IndexOutOfBounds)?;
-    let payload_len = plaintext_end.saturating_sub(PADDING_LENGTH_LEN);
+    let plaintext_end = PADDING_LENGTH_LEN + payload_len;
 
     // Sequence numbers are on 32 bits and wrap.
     // https://tools.ietf.org/html/rfc4253#section-6.4
@@ -429,7 +435,7 @@ pub(crate) const PACKET_LENGTH_LEN: usize = 4;
 
 const MINIMUM_PACKET_LEN: usize = 16;
 // Keep the transport limit aligned with the 256 KiB channel packet baseline.
-const MAXIMUM_PACKET_LEN_BASELINE: usize = 256 * 1024;
+pub(crate) const MAXIMUM_PACKET_LEN_BASELINE: usize = 256 * 1024;
 const CHANNEL_DATA_PACKET_OVERHEAD: usize = 1 + 4 + 4;
 const CHANNEL_EXTENDED_DATA_PACKET_OVERHEAD: usize = CHANNEL_DATA_PACKET_OVERHEAD + 4;
 const PADDING_LENGTH_LEN: usize = 1;
@@ -440,7 +446,7 @@ const MINIMUM_PADDING_LEN: usize = 4;
 const MAXIMUM_PADDING_LEN: usize = 19;
 const MAXIMUM_PACKET_LEN_HEADROOM: usize =
     PADDING_LENGTH_LEN + CHANNEL_EXTENDED_DATA_PACKET_OVERHEAD + MAXIMUM_PADDING_LEN;
-const MAXIMUM_PACKET_LEN: usize = MAXIMUM_PACKET_LEN_BASELINE + MAXIMUM_PACKET_LEN_HEADROOM;
+pub(crate) const MAXIMUM_PACKET_LEN: usize = MAXIMUM_PACKET_LEN_BASELINE + MAXIMUM_PACKET_LEN_HEADROOM;
 // Keep post-decompression growth within the same packet-acceptance model as
 // the transport read path.
 #[cfg_attr(not(feature = "flate2"), allow(dead_code))]

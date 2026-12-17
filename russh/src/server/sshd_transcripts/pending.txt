@@ -12,31 +12,6 @@ KEXINIT, the server's strict marker first
 KEXINIT, zero at the end of a list
 KEXINIT, zero at the end of the ciphers
 KEXINIT, zero for the languages
-aes128-ctr hmac-sha2-256, no payload
-aes128-ctr hmac-sha2-256, padding as long as the packet
-aes128-ctr hmac-sha2-256, the framing of the answers
-aes128-ctr hmac-sha2-256, type 0
-aes128-gcm@openssh.com none, four bytes of length 262160
-aes128-gcm@openssh.com none, four bytes of length 262176
-aes128-gcm@openssh.com none, no payload
-aes128-gcm@openssh.com none, padding as long as the packet
-aes128-gcm@openssh.com none, the framing of the answers
-aes128-gcm@openssh.com none, type 0
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 0
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 17
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 262160
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 262176
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 262192
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 4
-aes256-ctr umac-64-etm@openssh.com, four bytes of length 4294967295
-aes256-ctr umac-64-etm@openssh.com, no payload
-aes256-ctr umac-64-etm@openssh.com, padding as long as the packet
-aes256-ctr umac-64-etm@openssh.com, the framing of the answers
-aes256-ctr umac-64-etm@openssh.com, type 0
-chacha20-poly1305@openssh.com none, no payload
-chacha20-poly1305@openssh.com none, padding as long as the packet
-chacha20-poly1305@openssh.com none, the framing of the answers
-chacha20-poly1305@openssh.com none, type 0
 channel, a program behind a shut window
 channel, both streams gather behind a shut window
 channel, close behind a shut window
@@ -65,7 +40,6 @@ channel, extended data, no type, before a program
 channel, extended data, no type, to a program
 channel, extended data, type 2, after the client's close
 channel, in one piece, a PING and a fatal message
-channel, in one piece, a global request and a fatal message
 channel, in one piece, a request and a fatal message
 channel, in one piece, close and a request
 channel, in one piece, close and data
@@ -73,7 +47,6 @@ channel, in one piece, close and open
 channel, in one piece, close twice
 channel, in one piece, close, a global request and open
 channel, in one piece, open and a fatal message
-channel, in one piece, open and type 0
 channel, input a program does not read
 channel, input a program does not read, and a close
 channel, input a program does not read, and its end
@@ -83,25 +56,8 @@ channel, output gathers behind a small window
 channel, packets of 0
 channel, packets of 0 and a program that goes on
 channel, two programs, one behind a shut window
-clear, eight bytes of a length too long
-clear, eight zeros
-clear, four bytes of a length too long
-clear, four zeros
-clear, length 13
-clear, length 262144
-clear, length 262148
-clear, length 262172
-clear, length 262180
-clear, length 4
-clear, no payload
-clear, no payload and padding of 3
-clear, padding as long as the packet
-clear, seven bytes
-clear, type 0
-clear, type 0 and a body
 compressed, from the login on
 compressed, large messages
-compressed, no payload
 global, cancel, a byte behind it
 global, cancel, host not UTF-8
 global, forward
@@ -119,9 +75,7 @@ guess, another host key, KEX_ECDH_INIT
 guess, another method, KEXINIT
 guess, another method, KEX_ECDH_INIT
 guess, another method, NEWKEYS
-guess, another method, PING
 guess, another method, SERVICE_REQUEST
-guess, another method, type 0
 guess, another method, type 34
 guess, another method, type 49
 guess, right, KEX_ECDH_INIT
@@ -131,7 +85,6 @@ guess, strict, another method, KEXINIT
 guess, strict, another method, NEWKEYS
 guess, strict, another method, SERVICE_REQUEST
 guess, strict, another method, UNIMPLEMENTED
-guess, strict, another method, type 0
 guess, strict, another method, type 34
 guess, strict, another method, type 49
 identification, 254 bytes
@@ -234,8 +187,6 @@ open, tun, mode 5 for 3.0.5p1
 open, tun, mode 5 for Twisted
 open, tun, mode 5 for TwistedConch
 open, x11, no body
-order, after NEWKEYS: DEBUG, empty
-order, after NEWKEYS: DEBUG, no language
 order, after NEWKEYS: EXT_INFO, 1023 entries announced
 order, after NEWKEYS: EXT_INFO, 1024 entries announced
 order, after NEWKEYS: EXT_INFO, a byte behind it
@@ -245,70 +196,27 @@ order, after NEWKEYS: KEXINIT
 order, after NEWKEYS: KEXINIT, empty
 order, after NEWKEYS: NEWKEYS
 order, after NEWKEYS: NEWKEYS, a byte behind it
-order, after NEWKEYS: PING
-order, after NEWKEYS: PING, a byte behind it
-order, after NEWKEYS: PING, empty
-order, after NEWKEYS: PONG
-order, after NEWKEYS: PONG, empty
-order, after NEWKEYS: UNIMPLEMENTED, empty
-order, after NEWKEYS: type 0
-order, after a refusal: DEBUG, empty
-order, after a refusal: DEBUG, no language
 order, after a refusal: KEXINIT
 order, after a refusal: KEXINIT, empty
 order, after a refusal: NEWKEYS
 order, after a refusal: NEWKEYS, a byte behind it
-order, after a refusal: PING
-order, after a refusal: PING, a byte behind it
-order, after a refusal: PING, empty
-order, after a refusal: PONG
-order, after a refusal: PONG, empty
-order, after a refusal: UNIMPLEMENTED, empty
-order, after a refusal: type 0
 order, after a refusal: type 63
 order, after the login: CHANNEL_FAILURE
 order, after the login: CHANNEL_FAILURE, a byte behind it
 order, after the login: CHANNEL_SUCCESS
 order, after the login: CHANNEL_SUCCESS, empty
-order, after the login: DEBUG, empty
-order, after the login: DEBUG, no language
 order, after the login: NEWKEYS
 order, after the login: NEWKEYS, a byte behind it
-order, after the login: PING
-order, after the login: PING, a byte behind it
-order, after the login: PING, empty
-order, after the login: PONG
-order, after the login: PONG, empty
 order, after the login: REQUEST_FAILURE, a body
-order, after the login: UNIMPLEMENTED, empty
-order, after the login: type 0
-order, before a request: DEBUG, empty
-order, before a request: DEBUG, no language
 order, before a request: KEXINIT
 order, before a request: KEXINIT, empty
-order, before a request: PING
-order, before a request: PING, a byte behind it
-order, before a request: PING, empty
-order, before a request: PONG
-order, before a request: PONG, empty
-order, before a request: UNIMPLEMENTED, empty
-order, before a request: type 0
 order, in a re-key after KEXINIT: CHANNEL_FAILURE
 order, in a re-key after KEXINIT: CHANNEL_FAILURE, a byte behind it
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS, empty
-order, in a re-key after KEXINIT: DEBUG, empty
-order, in a re-key after KEXINIT: DEBUG, no language
 order, in a re-key after KEXINIT: NEWKEYS
 order, in a re-key after KEXINIT: NEWKEYS, a byte behind it
-order, in a re-key after KEXINIT: PING
-order, in a re-key after KEXINIT: PING, a byte behind it
-order, in a re-key after KEXINIT: PING, empty
-order, in a re-key after KEXINIT: PONG
-order, in a re-key after KEXINIT: PONG, empty
 order, in a re-key after KEXINIT: REQUEST_FAILURE, a body
-order, in a re-key after KEXINIT: UNIMPLEMENTED, empty
-order, in a re-key after KEXINIT: type 0
 order, in a re-key before NEWKEYS: CHANNEL_DATA
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
@@ -320,8 +228,6 @@ order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
 order, in a re-key before NEWKEYS: CHANNEL_WINDOW_ADJUST
 order, in a re-key before NEWKEYS: DEBUG
 order, in a re-key before NEWKEYS: DEBUG, a byte behind it
-order, in a re-key before NEWKEYS: DEBUG, empty
-order, in a re-key before NEWKEYS: DEBUG, no language
 order, in a re-key before NEWKEYS: DEBUG, zero inside
 order, in a re-key before NEWKEYS: EXT_INFO
 order, in a re-key before NEWKEYS: EXT_INFO, 1023 entries announced
@@ -339,9 +245,7 @@ order, in a re-key before NEWKEYS: KEX_ECDH_INIT, empty
 order, in a re-key before NEWKEYS: NEWKEYS
 order, in a re-key before NEWKEYS: PING
 order, in a re-key before NEWKEYS: PING, a byte behind it
-order, in a re-key before NEWKEYS: PING, empty
 order, in a re-key before NEWKEYS: PONG
-order, in a re-key before NEWKEYS: PONG, empty
 order, in a re-key before NEWKEYS: REQUEST_FAILURE
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
 order, in a re-key before NEWKEYS: REQUEST_SUCCESS
@@ -353,7 +257,6 @@ order, in a re-key before NEWKEYS: SERVICE_REQUEST, another
 order, in a re-key before NEWKEYS: SERVICE_REQUEST, empty
 order, in a re-key before NEWKEYS: UNIMPLEMENTED
 order, in a re-key before NEWKEYS: UNIMPLEMENTED, a byte behind it
-order, in a re-key before NEWKEYS: UNIMPLEMENTED, empty
 order, in a re-key before NEWKEYS: USERAUTH_REQUEST, empty
 order, in a re-key before NEWKEYS: type 0
 order, in a re-key before NEWKEYS: type 101
@@ -377,8 +280,6 @@ order, in a re-key before NEWKEYS: type 79
 order, in a re-key before NEWKEYS: type 8
 order, loose, after KEXINIT: DEBUG
 order, loose, after KEXINIT: DEBUG, a byte behind it
-order, loose, after KEXINIT: DEBUG, empty
-order, loose, after KEXINIT: DEBUG, no language
 order, loose, after KEXINIT: DEBUG, zero inside
 order, loose, after KEXINIT: EXT_INFO
 order, loose, after KEXINIT: EXT_INFO, 1023 entries announced
@@ -403,8 +304,6 @@ order, loose, after KEXINIT: SERVICE_REQUEST, another
 order, loose, after KEXINIT: SERVICE_REQUEST, empty
 order, loose, after KEXINIT: UNIMPLEMENTED
 order, loose, after KEXINIT: UNIMPLEMENTED, a byte behind it
-order, loose, after KEXINIT: UNIMPLEMENTED, empty
-order, loose, after KEXINIT: type 0
 order, loose, after KEXINIT: type 19
 order, loose, after KEXINIT: type 22
 order, loose, after KEXINIT: type 31
@@ -413,8 +312,6 @@ order, loose, after KEXINIT: type 49
 order, loose, after KEXINIT: type 8
 order, loose, before KEXINIT: DEBUG
 order, loose, before KEXINIT: DEBUG, a byte behind it
-order, loose, before KEXINIT: DEBUG, empty
-order, loose, before KEXINIT: DEBUG, no language
 order, loose, before KEXINIT: DEBUG, zero inside
 order, loose, before KEXINIT: EXT_INFO
 order, loose, before KEXINIT: EXT_INFO, 1023 entries announced
@@ -438,8 +335,6 @@ order, loose, before KEXINIT: SERVICE_REQUEST, another
 order, loose, before KEXINIT: SERVICE_REQUEST, empty
 order, loose, before KEXINIT: UNIMPLEMENTED
 order, loose, before KEXINIT: UNIMPLEMENTED, a byte behind it
-order, loose, before KEXINIT: UNIMPLEMENTED, empty
-order, loose, before KEXINIT: type 0
 order, loose, before KEXINIT: type 19
 order, loose, before KEXINIT: type 22
 order, loose, before KEXINIT: type 31
@@ -517,14 +412,6 @@ order, loose, before NEWKEYS: type 66
 order, loose, before NEWKEYS: type 79
 order, loose, before NEWKEYS: type 8
 order, strict, after KEXINIT: KEX_ECDH_INIT
-order, strict, after KEXINIT: type 0
-order, strict, before KEXINIT: DEBUG, empty
-order, strict, before KEXINIT: DEBUG, no language
-order, strict, before KEXINIT: PING
-order, strict, before KEXINIT: PING, a byte behind it
-order, strict, before KEXINIT: PONG
-order, strict, before KEXINIT: UNIMPLEMENTED, empty
-order, strict, before KEXINIT: type 0
 order, strict, before NEWKEYS: CHANNEL_DATA
 order, strict, before NEWKEYS: CHANNEL_FAILURE
 order, strict, before NEWKEYS: CHANNEL_FAILURE, a byte behind it
@@ -609,7 +496,6 @@ prove ssh-ed25519, four times
 publickey-hostbound-v00@openssh.com, flag only
 publickey-hostbound-v00@openssh.com, no algorithm
 publickey-hostbound-v00@openssh.com, no body
-re-key, requests before KEX_ECDH_INIT
 re-key, to zlib
 request, auth-agent-req, a byte behind it, after a program
 request, auth-agent-req, a byte behind it, to a program
@@ -748,9 +634,6 @@ requests, another user
 requests, long names
 requests, names not UTF-8
 requests, none again with a byte behind it
-requests, six refused
-service, control characters
-service, empty
 service, long
 service, not UTF-8
 service, zero at the end

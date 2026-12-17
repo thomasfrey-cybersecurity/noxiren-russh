@@ -61,6 +61,10 @@ impl SealingKey for RecordingKey {
         self.inner.fill_padding(padding_out);
     }
 
+    fn frame_as_openssh(&mut self) {
+        self.inner.frame_as_openssh();
+    }
+
     fn tag_len(&self) -> usize {
         self.inner.tag_len()
     }

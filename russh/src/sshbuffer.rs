@@ -324,7 +324,7 @@ fn packet_bytes_compressed_matches_packet_output() {
 
 /// SSH packet read/write buffer. Uses Vec<u8> (not CryptoVec/mlocked) because
 /// packet data is not secret material.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SSHBuffer {
     pub buffer: Vec<u8>,
     pub len: usize,   // next packet length.
@@ -332,6 +332,14 @@ pub struct SSHBuffer {
     // Sequence numbers are on 32 bits and wrap.
     // https://tools.ietf.org/html/rfc4253#section-6.4
     pub seqn: Wrapping<u32>,
+    /// The longest packet to read.
+    pub(crate) max_packet_len: usize,
+}
+
+impl Default for SSHBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SSHBuffer {
@@ -341,6 +349,7 @@ impl SSHBuffer {
             len: 0,
             bytes: 0,
             seqn: Wrapping(0),
+            max_packet_len: cipher::MAXIMUM_PACKET_LEN,
         }
     }
 
@@ -402,6 +411,8 @@ pub(crate) struct PacketWriter {
     write_buffer: SSHBuffer,
     /// The packets sealed with `cipher`.
     sealed: u32,
+    /// Pad the packets as OpenSSH.
+    pub(crate) as_openssh: bool,
 }
 
 impl Debug for PacketWriter {
@@ -426,6 +437,7 @@ impl PacketWriter {
             packet_buffer: Vec::new(),
             write_buffer: SSHBuffer::new(),
             sealed: 0,
+            as_openssh: false,
         }
     }
 
@@ -648,7 +660,10 @@ impl PacketWriter {
         self.sealed = u32::MAX - left;
     }
 
-    fn set_cipher(&mut self, cipher: Box<dyn SealingKey + Send>) {
+    fn set_cipher(&mut self, mut cipher: Box<dyn SealingKey + Send>) {
+        if self.as_openssh {
+            cipher.frame_as_openssh();
+        }
         self.cipher = cipher;
         self.sealed = 0;
         // Every cipher installation starts a new key epoch. In particular,
