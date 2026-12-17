@@ -13,6 +13,13 @@ fn names_one_of(client_id: &[u8], names: &[&[u8]]) -> bool {
     names.iter().any(|name| software.starts_with(name))
 }
 
+/// Whether the software has `name` anywhere in it.
+fn software_has(client_id: &[u8], name: &[u8]) -> bool {
+    client_software(client_id)
+        .windows(name.len())
+        .any(|part| part == name)
+}
+
 /// Whether sshd counts the client as a recent OpenSSH (`SSH_NEW_OPENSSH`):
 /// it alone gets `eow@openssh.com`.
 pub(super) fn recent_openssh(client_id: &[u8]) -> bool {
@@ -53,15 +60,14 @@ pub(super) fn spared_host_keys(client_id: &[u8]) -> bool {
 
 /// The clients sshd sends no DEBUG (`SSH_BUG_DEBUG`).
 pub(super) fn no_debug(client_id: &[u8]) -> bool {
-    names_one_of(client_id, &[b"3.0.", b"Twisted"]) && !names_one_of(client_id, &[b"Twisted_"])
+    names_one_of(client_id, &[b"3.0.", b"Twisted"])
+        && !names_one_of(client_id, &[b"Twisted_"])
+        && !software_has(client_id, b"MindTerm")
 }
 
 /// The programs that look for servers, which sshd leaves without a word
 /// (`SSH_BUG_PROBE` and `SSH_BUG_SCANNER`).
 pub(super) fn looks_for_servers(client_id: &[u8]) -> bool {
-    const MAPPER: &[u8] = b"SSH_Version_Mapper";
-    let software = client_software(client_id);
-    let names = |name: &[u8]| software.windows(name.len()).any(|part| part == name);
     let others: &[&[u8]] = &[
         b"OpenSSH",
         b"Sun_SSH_1.0",
@@ -70,8 +76,8 @@ pub(super) fn looks_for_servers(client_id: &[u8]) -> bool {
         b"1.7 SecureFX",
         b"Cisco-1.",
     ];
-    (software.starts_with(b"Probe-") || names(MAPPER))
-        && !names(b"MindTerm")
+    (names_one_of(client_id, &[b"Probe-"]) || software_has(client_id, b"SSH_Version_Mapper"))
+        && !software_has(client_id, b"MindTerm")
         && !names_one_of(client_id, others)
 }
 
@@ -87,6 +93,7 @@ mod tests {
             ("Twisted", false, false),
             ("TwistedX", false, false),
             ("3.0.1", false, false),
+            ("3.0.MindTerm", true, false),
             ("3.0 SecureCRT", true, false),
             ("Probe-x", true, true),
             ("a Probe-x", true, false),

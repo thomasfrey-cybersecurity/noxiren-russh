@@ -4045,7 +4045,9 @@ impl Session {
                     "Received extended_data after EOF on channel {id}."
                 )))
             }
-            msg::CHANNEL_EXTENDED_DATA if split_u32(rest).is_none() => invalid(),
+            msg::CHANNEL_EXTENDED_DATA if split_u32(rest).is_none() => Ok(Screened::Refuse(
+                "Invalid extended_data message".to_owned(),
+            )),
             // sshd's sessions read no extended data from a client.
             msg::CHANNEL_EXTENDED_DATA if self.common.config.manual_window => {
                 Ok(Screened::Ignore(id))

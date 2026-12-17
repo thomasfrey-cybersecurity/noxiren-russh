@@ -190,13 +190,14 @@ impl<R: AsyncRead + Unpin> SshRead<R> {
     /// Reads the client's identification as OpenSSH's sshd does
     /// (`kex_exchange_identification`): byte by byte, so that nothing behind
     /// it is read if it is refused. An inner error is a refusal, with what to
-    /// tell the client. At most [`OPENSSH_ID_MAX_LEN`] bytes are kept.
+    /// tell the client. At most [`OPENSSH_ID_MAX_LEN`] bytes are kept, and
+    /// as many carriage returns read, of which sshd reads any number.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) async fn read_client_id_as_openssh(
         &mut self,
     ) -> Result<Result<Vec<u8>, &'static str>, Error> {
         let mut line = Vec::new();
-        let mut line_ends = false;
+        let mut line_ends = 0;
         loop {
             let mut byte = [0];
             if AsyncReadExt::read(&mut self.r, &mut byte).await? == 0 {
@@ -204,9 +205,10 @@ impl<R: AsyncRead + Unpin> SshRead<R> {
             }
             match byte {
                 [b'\n'] => break,
-                [b'\r'] => line_ends = true,
+                [b'\r'] if line_ends < OPENSSH_ID_MAX_LEN => line_ends += 1,
+                [b'\r'] => return Ok(Err(INVALID_ID)),
                 [0] => return Ok(Err(INVALID_ID)),
-                _ if line_ends || line.len() == OPENSSH_ID_MAX_LEN => return Ok(Err(INVALID_ID)),
+                _ if line_ends > 0 || line.len() == OPENSSH_ID_MAX_LEN => return Ok(Err(INVALID_ID)),
                 [byte] => line.push(byte),
             }
         }
@@ -315,6 +317,20 @@ mod tests {
         ] {
             assert_eq!(parse_id(line), parsed, "{:?}", String::from_utf8_lossy(line));
         }
+    }
+
+    #[tokio::test]
+    async fn carriage_returns_before_the_line_end_are_bounded() {
+        for (count, taken) in [(OPENSSH_ID_MAX_LEN, true), (OPENSSH_ID_MAX_LEN + 1, false)] {
+            let data = format!("SSH-2.0-x{}\n", "\r".repeat(count));
+            let mut read = SshRead::new(data.as_bytes());
+            let id = read.read_client_id_as_openssh().await.unwrap();
+            assert_eq!(id, if taken { Ok(b"SSH-2.0-x".to_vec()) } else { Err(INVALID_ID) });
+        }
+        // And without an end.
+        let mut read = SshRead::new(tokio::io::repeat(b'\r'));
+        let id = read.read_client_id_as_openssh().await.unwrap();
+        assert_eq!(id, Err(INVALID_ID));
     }
 
     #[tokio::test]

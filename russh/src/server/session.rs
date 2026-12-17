@@ -948,7 +948,10 @@ impl Session {
                             let kex_was_active = self.kex.active();
                             match reply(&mut self, &mut handler, &mut pkt).await {
                                 Ok(_) => {},
-                                Err(e) => return Err(e),
+                                Err(e) => {
+                                    handler.message_failed(&pkt.buffer, &mut self).await;
+                                    return Err(e);
+                                }
                             }
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
 

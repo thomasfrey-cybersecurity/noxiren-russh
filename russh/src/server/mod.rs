@@ -1273,6 +1273,20 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
+    /// Called with the message whose handling ends the connection by an error,
+    /// before it does, such as one that cannot be read or one whose handler
+    /// method failed. `message` is as it came, its type first, and may be a
+    /// request to log in, with its password. The connection ends whatever this
+    /// returns.
+    #[allow(unused_variables)]
+    fn message_failed(
+        &mut self,
+        message: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Called before [`Config::openssh_connection`] ends the connection for
     /// what the client sent, with the text of the `SSH_MSG_DISCONNECT`.
     #[allow(unused_variables)]

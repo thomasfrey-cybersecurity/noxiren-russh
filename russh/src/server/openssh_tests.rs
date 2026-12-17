@@ -145,6 +145,10 @@ impl Handler for Probe {
         Ok(false)
     }
 
+    async fn message_failed(&mut self, message: &[u8], _session: &mut Session) {
+        self.record(format!("failed {message:?}"));
+    }
+
     async fn inexact_text(
         &mut self,
         message: &[u8],
@@ -998,6 +1002,16 @@ async fn names_are_read_as_openssh_reads_them() {
 
     raw.send(&request(0, b"fo\0o", true)).await;
     raw.ended().await;
+    raw.saw(&format!("failed {:?}", request(0, b"fo\0o", true))).await;
+
+    // A command that ends the connection is told of as it came.
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open(0).await;
+    let mut exec = request(0, b"exec", true);
+    encode_string(&mut exec, b"a\0b");
+    raw.send(&exec).await;
+    raw.ended().await;
+    raw.saw(&format!("failed {exec:?}")).await;
 }
 
 #[test]

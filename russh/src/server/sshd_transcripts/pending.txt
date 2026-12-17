@@ -4,8 +4,6 @@ channel, close behind a shut window
 channel, data past the window
 channel, eow behind a shut window
 channel, eow to a program
-channel, extended data, no type, after the server's close
-channel, extended data, no type, to a program
 channel, in one piece, a PING and a fatal message
 channel, in one piece, a request and a fatal message
 channel, in one piece, close and a request
