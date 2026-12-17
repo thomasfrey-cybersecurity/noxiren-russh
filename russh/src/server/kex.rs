@@ -147,9 +147,9 @@ impl ServerKex {
                 handler.kex_init_received(&input.buffer).await?;
 
                 let names = {
-                    self.exchange.client_kex_init = input.buffer.clone().into();
+                    self.exchange.client_kex_init = std::mem::take(&mut input.buffer).into();
                     negotiation::Server::read_kex(
-                        &input.buffer,
+                        &self.exchange.client_kex_init,
                         &self.config.preferred,
                         Some(&self.config.keys),
                         Some(&self.config.certificates),
@@ -162,7 +162,7 @@ impl ServerKex {
                 if names.strict_kex() && !self.cause.is_rekey() && input.seqn.0 != 1 {
                     return Err(strict_kex_violation(
                         msg::KEXINIT,
-                        input.seqn.0 as usize - 1,
+                        input.seqn.0.wrapping_sub(1) as usize,
                     ))?;
                 }
 

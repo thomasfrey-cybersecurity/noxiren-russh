@@ -1539,7 +1539,7 @@ async fn reply<H: Handler + Send>(
             _ => (session.common.strict_kex, false),
         };
         if strict_kex && session.common.encrypted.is_none() {
-            let mut seqno = pkt.seqn.0 - 1; // was incremented after read()
+            let mut seqno = pkt.seqn.0.wrapping_sub(1); // was incremented after read()
             // A wrong first_kex_packet_follows guess took sequence number 1 (and was validated as
             // the KEX packet it is): the real KEX packet and NEWKEYS follow one later.
             if guess_ignored && seqno >= 2 {

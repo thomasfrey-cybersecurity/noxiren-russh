@@ -682,24 +682,21 @@ impl Handle {
 }
 
 impl Session {
-    fn maybe_decompress(&mut self, buffer: &SSHBuffer) -> Result<IncomingSshPacket, Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
+    /// The packet read into `buffer`, which gives up its memory for it.
+    fn maybe_decompress(&mut self, buffer: &mut SSHBuffer) -> Result<IncomingSshPacket, Error> {
+        let seqn = buffer.seqn;
+        let mut packet = std::mem::take(&mut buffer.buffer);
+        packet.drain(..5.min(packet.len()));
+        if let Some(ref mut enc) = self.common.encrypted
+            && !matches!(enc.decompress, crate::compression::Decompress::None)
+        {
             let mut decomp = Vec::new();
-            Ok(IncomingSshPacket {
-                #[allow(clippy::indexing_slicing)] // length checked
-                buffer: enc.decompress.decompress(
-                    &buffer.buffer[5..],
-                    &mut decomp,
-                )?.into(),
-                seqn: buffer.seqn,
-            })
-        } else {
-            Ok(IncomingSshPacket {
-                #[allow(clippy::indexing_slicing)] // length checked
-                buffer: buffer.buffer[5..].into(),
-                seqn: buffer.seqn,
-            })
+            packet = enc.decompress.decompress(&packet, &mut decomp)?.into();
         }
+        Ok(IncomingSshPacket {
+            buffer: packet,
+            seqn,
+        })
     }
 
     /// Dispatch a single message received on the session's internal channel
@@ -966,7 +963,12 @@ impl Session {
                         break
                     }
 
-                    let mut pkt = self.maybe_decompress(&buffer)?;
+                    // sshd ends a first key exchange in which the sequence
+                    // number comes round: strict key exchange counts on it.
+                    if buffer.seqn.0 == 0 && self.common.encrypted.is_none() {
+                        return Err(crate::Error::Inconsistent.into());
+                    }
+                    let mut pkt = self.maybe_decompress(&mut buffer)?;
 
                     match pkt.buffer.first() {
                         None => (),
@@ -1974,7 +1976,7 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted {
             // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
             let mut key_extension_client = false;
-            if let Some(e) = &enc.exchange {
+            if let Some(e) = enc.exchange.replace(Exchange::default()) {
                 // As OpenSSH reads it, up to the first empty name.
                 let mut input = e.client_kex_init.get(17..).unwrap_or_default();
                 if let Ok(kex_list) = crate::parsing::PeerNames::read(&mut input) {
@@ -2255,8 +2257,8 @@ mod tests {
     async fn compressed_debug_is_ignored_after_server_parses_it() {
         let mut session = authenticated_session();
         let mut handler = TestHandler;
-        let buffer = incoming_packet(compressed_debug_payload(200 * 1024));
-        let mut pkt: IncomingSshPacket = session.maybe_decompress(&buffer).unwrap();
+        let mut buffer = incoming_packet(compressed_debug_payload(200 * 1024));
+        let mut pkt: IncomingSshPacket = session.maybe_decompress(&mut buffer).unwrap();
 
         super::super::reply(&mut session, &mut handler, &mut pkt)
             .await
@@ -2268,11 +2270,11 @@ mod tests {
     #[test]
     fn oversized_compressed_debug_is_rejected_before_server_ignores_it() {
         let mut session = authenticated_session();
-        let buffer = incoming_packet(compressed_debug_payload(
+        let mut buffer = incoming_packet(compressed_debug_payload(
             crate::cipher::MAXIMUM_DECOMPRESSED_PACKET_LEN + 1024,
         ));
 
-        let err = session.maybe_decompress(&buffer).unwrap_err();
+        let err = session.maybe_decompress(&mut buffer).unwrap_err();
         assert!(
             matches!(err, crate::Error::PacketSize(len) if len > crate::cipher::MAXIMUM_DECOMPRESSED_PACKET_LEN)
         );
@@ -2803,8 +2805,8 @@ mod tests {
         session: &mut Session,
         packet: Vec<u8>,
     ) -> Result<(), crate::Error> {
-        let buffer = incoming_packet(packet);
-        let mut pkt = session.maybe_decompress(&buffer).unwrap();
+        let mut buffer = incoming_packet(packet);
+        let mut pkt = session.maybe_decompress(&mut buffer).unwrap();
         super::super::reply(session, &mut TestHandler, &mut pkt).await
     }
 

@@ -227,7 +227,9 @@ impl<C> CommonSession<C> {
     /// `role`.
     pub(crate) fn newkeys(&mut self, newkeys: NewKeys, role: Role) {
         if let Some(ref mut enc) = self.encrypted {
-            enc.exchange = Some(newkeys.exchange);
+            // Its KEXINITs, which the peer may have filled, are of no use
+            // any more.
+            enc.exchange = Some(Exchange::default());
             enc.kex = newkeys.kex;
             enc.key = newkeys.key;
             enc.client_mac = newkeys.names.client_mac;
@@ -252,7 +254,11 @@ impl<C> CommonSession<C> {
     pub(crate) fn encrypted(&mut self, state: EncryptedState, newkeys: NewKeys, role: Role) {
         let strict_kex = newkeys.names.strict_kex();
         self.encrypted = Some(Encrypted {
-            exchange: Some(newkeys.exchange),
+            exchange: Some(match role {
+                Role::Client => Exchange::default(),
+                // `maybe_send_ext_info` reads the client's KEXINIT.
+                Role::Server => newkeys.exchange,
+            }),
             kex: newkeys.kex,
             key: newkeys.key,
             host_key_algorithm: newkeys.names.key,
