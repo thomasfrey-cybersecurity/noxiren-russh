@@ -128,11 +128,11 @@ pub(super) struct Client {
     events: VecDeque<Event>,
     ended: bool,
     /// What came before a probe's first step beyond what was waited for.
-    seen: Vec<String>,
+    pub(super) seen: Vec<String>,
 
     our_kexinit: Option<Vec<u8>>,
     their_kexinit: Option<Vec<u8>>,
-    known: Known,
+    pub(super) known: Known,
     strict: bool,
     /// The keys of the key exchange under way, each with whether its
     /// direction is compressed.

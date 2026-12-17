@@ -73,7 +73,7 @@ pub(crate) struct Encrypted {
 /// session holds during a key exchange, which lets none of them out. A peer
 /// gets there only with requests it sent before it saw our KEXINIT, or with
 /// one it leaves unanswered.
-const MAX_HELD_REPLIES: usize = 256 * 1024;
+pub(crate) const MAX_HELD_REPLIES: usize = 256 * 1024;
 
 /// The most bytes a message of `len` bytes takes up on the wire, with any of
 /// the ciphers and compressions: the key it goes out with may not be known
@@ -2058,6 +2058,23 @@ mod tests {
             }
         }
         writers
+    }
+
+    /// Whatever the sizes of the messages that wait, they take up little more
+    /// memory than they are.
+    #[test]
+    fn waiting_messages_do_not_double_their_buffer() {
+        let message = [0; 500];
+        for first in 1..message.len() {
+            let mut write = Vec::new();
+            push_packet!(write, write.extend_from_slice(&message[first..]));
+            while write.len() < 230 * 1024 {
+                push_packet!(write, write.extend_from_slice(&message));
+                let most = (2 * crate::sshbuffer::KEPT).max(write.len() / 4 * 5 + 2048);
+                let (size, len) = (write.capacity(), write.len());
+                assert!(size <= most, "{size} bytes for {len}, the first {first} shorter");
+            }
+        }
     }
 
     #[test]

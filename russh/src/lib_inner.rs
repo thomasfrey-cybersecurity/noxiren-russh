@@ -47,6 +47,9 @@ pub(crate) use helpers::map_err;
 macro_rules! push_packet {
     ( $buffer:expr, $x:expr ) => {{
         use byteorder::{BigEndian, ByteOrder};
+        use $crate::sshbuffer::Waits as _;
+        // What most messages take up; larger ones make room themselves.
+        $buffer.make_room(1024);
         let i0 = $buffer.len();
         $buffer.extend(b"\0\0\0\0");
         let x = $x;

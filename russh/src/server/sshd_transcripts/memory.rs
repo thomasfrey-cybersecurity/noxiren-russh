@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use super::client::{Client, Offer, Step};
 use super::probes;
 use crate::server::*;
+use crate::session::{MAX_HELD_REPLIES, sealed_at_most};
 use crate::tests::raw_no_crypto::{encode_string, push_u32};
 use crate::{Channel, msg};
 
@@ -243,11 +244,30 @@ async fn most_held(compression: &'static str, channels: u32) -> isize {
         0 => ping(LARGE),
         _ => with_string(request, &NOISE.repeat(8)[..LARGE]),
     };
-    client.until(&Step::Send(vec![kexinit]), "KEXINIT").await;
+    client.until(&Step::Send(vec![kexinit.clone()]), "KEXINIT").await;
     client.step(&Step::Send(vec![ask; 2400]), Some(0), quiet, quiet).await;
-    client.step(&Step::Send(vec![large]), Some(0), quiet, quiet).await;
+    client.step(&Step::Send(vec![large.clone()]), Some(0), quiet, quiet).await;
     client.until(&Step::Send(vec![probes::ecdh_init()]), "NEWKEYS").await;
     client.step(&Step::Send(vec![vec![msg::NEWKEYS]]), None, quiet, quiet).await;
+
+    // Another one, in which the answers are as long as they get: proofs of
+    // host keys.
+    let mut prove = with_string(vec![msg::GLOBAL_REQUEST], b"hostkeys-prove-00@openssh.com");
+    prove.push(1);
+    for name in [&b"ssh-ed25519"[..], b"ssh-rsa"] {
+        let mut keys = client.known.announced.iter();
+        encode_string(&mut prove, keys.find(|key| key[4..].starts_with(name)).unwrap());
+    }
+    let answer = 1 + (4 + 4 + 11 + 4 + 64) + (4 + 4 + 12 + 4 + 384);
+    let count = MAX_HELD_REPLIES / sealed_at_most(answer);
+    client.until(&Step::Send(vec![kexinit]), "KEXINIT").await;
+    client.step(&Step::Send(vec![prove; count]), Some(0), quiet, 5 * quiet).await;
+    client.step(&Step::Send(vec![large]), Some(0), quiet, quiet).await;
+    client.until(&Step::Send(vec![probes::ecdh_init()]), "NEWKEYS").await;
+    let mut lines = std::mem::take(&mut client.seen);
+    lines.extend(client.step(&Step::Send(vec![vec![msg::NEWKEYS]]), None, quiet, 5 * quiet).await);
+    let proven = lines.iter().filter(|line| line.contains("REQUEST_SUCCESS")).count();
+    assert_eq!(proven, count, "{lines:?}");
 
     // The windows open, and the client does not read.
     set(true);
@@ -276,7 +296,7 @@ async fn the_memory_of_a_connection_is_bounded() {
     const CHANNEL: isize = 76 * 1024;
     // Made here, so that no connection is charged for it.
     assert!(!NOISE.is_empty());
-    for (compression, rest) in [("none", 900 * 1024), ("zlib@openssh.com", 1250 * 1024)] {
+    for (compression, rest) in [("none", 1100 * 1024), ("zlib@openssh.com", 1450 * 1024)] {
         let held = tokio::join!(
             most_held(compression, 0),
             most_held(compression, 1),

@@ -4672,6 +4672,7 @@ impl Session {
                             Ok(proof) => {
                                 if let Some(ref mut enc) = self.common.encrypted {
                                     self.common.wants_reply = false;
+                                    enc.write.make_room(4 + 1 + proof.len());
                                     push_packet!(enc.write, {
                                         enc.write.push(msg::REQUEST_SUCCESS);
                                         enc.write.extend_from_slice(&proof);
@@ -4705,6 +4706,7 @@ impl Session {
                                     && let Some(ref mut enc) = self.common.encrypted
                                 {
                                     self.common.wants_reply = false;
+                                    enc.write.make_room(4 + 1 + reply.len());
                                     push_packet!(enc.write, {
                                         enc.write.push(msg::REQUEST_SUCCESS);
                                         enc.write.extend(&reply);

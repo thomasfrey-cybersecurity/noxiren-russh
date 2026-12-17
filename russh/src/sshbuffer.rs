@@ -431,6 +431,23 @@ pub(crate) fn empty(buffer: &mut Vec<u8>) {
     }
 }
 
+/// A buffer of messages or packets that wait.
+pub(crate) trait Waits {
+    /// Make room for `additional` bytes. Once the buffer is large it grows by
+    /// a quarter, not to twice its size.
+    fn make_room(&mut self, additional: usize);
+}
+
+impl Waits for Vec<u8> {
+    fn make_room(&mut self, additional: usize) {
+        if self.len().saturating_add(additional) <= KEPT {
+            self.reserve(additional);
+        } else if self.capacity() - self.len() < additional {
+            self.reserve_exact(additional.saturating_add(self.capacity() / 4));
+        }
+    }
+}
+
 /// Incoming SSH packet after decryption and optional decompression.
 /// Uses Vec<u8> (not CryptoVec/mlocked) because incoming network data is not secret.
 #[derive(Debug)]
@@ -627,15 +644,9 @@ impl PacketWriter {
         self.grow(additional);
     }
 
-    /// Make room for `additional` bytes of output. Once the output is large it
-    /// grows by a quarter, not to twice its size.
+    /// Make room for `additional` bytes of output.
     pub(crate) fn grow(&mut self, additional: usize) {
-        let buffer = &mut self.write_buffer.buffer;
-        if buffer.len().saturating_add(additional) <= KEPT {
-            buffer.reserve(additional);
-        } else if buffer.capacity() - buffer.len() < additional {
-            buffer.reserve_exact(additional.saturating_add(buffer.capacity() / 4));
-        }
+        self.write_buffer.buffer.make_room(additional);
     }
 
     /// Sends and returns the packet contents for callers that need to retain
