@@ -466,7 +466,7 @@ async fn a_second_close_from_the_client_is_ignored() {
 
     raw.handle().exit_status_request(ChannelId(0), 0).await.unwrap();
     raw.handle().eof(ChannelId(0)).await.unwrap();
-    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    raw.handle().end_of_write(ChannelId(0), false).await.unwrap();
     raw.handle().close(ChannelId(0)).await.unwrap();
     // No end of file and no eow@openssh.com after the client's close.
     let status = raw.recv().await;
@@ -649,86 +649,72 @@ async fn a_client_may_take_no_packets() {
     assert_eq!(raw.open(1).await, 1);
 }
 
-/// The data of a channel queued back to back goes out as one message, as
-/// `sshd` sends in one what a command wrote while it was busy: up to the
-/// packet `sshd` sends at most, and never across a change of stream or of
-/// message.
+/// What gathered while the client's window was shut goes out in as few
+/// messages as it fits into, one of each stream at a time, and the end of
+/// file behind the last.
 #[tokio::test]
-async fn data_queued_back_to_back_goes_out_together() {
+async fn output_that_waited_goes_out_together() {
     let mut raw = Raw::connect(Options::default()).await;
     raw.open_with(0, 0, 32768).await;
     raw.exec(0).await;
     let handle = raw.handle();
-    let send = |data: &'static [u8]| handle.data(ChannelId(0), bytes::Bytes::from_static(data));
-    // Without window the first is held, and what follows waits in the queue.
-    send(b"a").await.unwrap();
+    let data = |data: Vec<u8>| handle.data(ChannelId(0), data);
+    let errors = |data: Vec<u8>| handle.extended_data(ChannelId(0), 1, data);
+    data(b"abc".to_vec()).await.unwrap();
+    errors(b"e".to_vec()).await.unwrap();
     raw.silent().await;
-    for piece in [b"b".as_slice(), b"c", b"d"] {
-        send(piece).await.unwrap();
-    }
-    handle
-        .extended_data(ChannelId(0), 1, bytes::Bytes::from_static(b"e"))
-        .await
-        .unwrap();
-    send(b"f").await.unwrap();
-    let large = vec![b'g'; 20_000];
-    for _ in 0..2 {
-        handle
-            .data(ChannelId(0), bytes::Bytes::from(large.clone()))
-            .await
-            .unwrap();
-    }
+    data(vec![b'g'; 20_000]).await.unwrap();
+    errors(b"f".to_vec()).await.unwrap();
+    data(vec![b'g'; 20_000]).await.unwrap();
     handle.eof(ChannelId(0)).await.unwrap();
-    raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
-    let shown = |kind: u8, numbers: &[u32], data: &[u8]| {
-        let mut shown = message(kind, numbers);
-        encode_string(&mut shown, data);
-        shown
-    };
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"a"));
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"bcd"));
-    assert_eq!(raw.recv().await, shown(EXTENDED_DATA, &[0, 1], b"e"));
-    // The first large piece joins the last small one; the second would
-    // pass the packet.
-    let joined = [b"f".as_slice(), &large].concat();
-    assert_eq!(raw.recv().await, shown(DATA, &[0], &joined));
-    assert_eq!(raw.recv().await, shown(DATA, &[0], &large));
-    assert_eq!(raw.recv().await, message(EOF, &[0]));
-}
-
-/// Joined data that meets a short window keeps its order with what
-/// follows, and nothing is lost: what the window does not take waits.
-#[tokio::test]
-async fn joined_data_in_a_short_window_keeps_its_order() {
-    let mut raw = Raw::connect(Options::default()).await;
-    raw.open_with(0, 0, 32768).await;
-    raw.exec(0).await;
-    let handle = raw.handle();
-    let send = |data: &'static [u8]| handle.data(ChannelId(0), bytes::Bytes::from_static(data));
-    send(b"a").await.unwrap();
     raw.silent().await;
-    send(b"bc").await.unwrap();
-    send(b"d").await.unwrap();
-    handle
-        .extended_data(ChannelId(0), 1, bytes::Bytes::from_static(b"e"))
-        .await
-        .unwrap();
-    send(b"f").await.unwrap();
-    handle.eof(ChannelId(0)).await.unwrap();
     let shown = |kind: u8, numbers: &[u32], data: &[u8]| {
         let mut shown = message(kind, numbers);
         encode_string(&mut shown, data);
         shown
     };
     raw.send(&message(WINDOW_ADJUST, &[0, 2])).await;
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"a"));
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"b"));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], b"ab"));
     raw.silent().await;
     raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"cd"));
-    assert_eq!(raw.recv().await, shown(EXTENDED_DATA, &[0, 1], b"e"));
-    assert_eq!(raw.recv().await, shown(DATA, &[0], b"f"));
+    let large = vec![b'g'; 40_000];
+    let joined = [b"c".as_slice(), &large[..32_767]].concat();
+    assert_eq!(raw.recv().await, shown(DATA, &[0], &joined));
+    assert_eq!(raw.recv().await, shown(EXTENDED_DATA, &[0, 1], b"ef"));
+    assert_eq!(raw.recv().await, shown(DATA, &[0], &large[32_767..]));
     assert_eq!(raw.recv().await, message(EOF, &[0]));
+}
+
+/// 64 KiB of a channel's output wait for the client's window and not a byte
+/// more: what writes them waits then, and nothing else does.
+#[tokio::test]
+async fn a_shut_window_holds_up_one_program_after_64_kib() {
+    let mut raw = Raw::connect(Options::default()).await;
+    raw.open_with(0, 0, 32768).await;
+    raw.exec(0).await;
+    let handle = raw.handle();
+    let full = handle.data(ChannelId(0), vec![b'x'; 65_536]);
+    tokio::time::timeout(Duration::from_secs(5), full).await.unwrap().unwrap();
+    let mut more = Box::pin(handle.extended_data(ChannelId(0), 1, "y"));
+    let waited = tokio::time::timeout(Duration::from_millis(200), &mut more);
+    assert!(waited.await.is_err(), "more than 64 KiB are held");
+
+    assert_eq!(raw.open(1).await, 1);
+    raw.exec(1).await;
+    handle.data(ChannelId(1), "z").await.unwrap();
+    let mut expected = message(DATA, &[1]);
+    encode_string(&mut expected, b"z");
+    assert_eq!(raw.recv().await, expected);
+
+    raw.send(&message(WINDOW_ADJUST, &[0, 1])).await;
+    let mut expected = message(DATA, &[0]);
+    encode_string(&mut expected, b"x");
+    assert_eq!(raw.recv().await, expected);
+    tokio::time::timeout(Duration::from_secs(5), more).await.unwrap().unwrap();
+    // A channel that closes gives its room back to who still waits for it.
+    let more = handle.data(ChannelId(0), "z");
+    raw.send(&message(CLOSE, &[0])).await;
+    tokio::time::timeout(Duration::from_secs(5), more).await.unwrap().unwrap();
 }
 
 /// A KEXINIT whose lists are `lists`, followed by `tail`.
@@ -865,7 +851,7 @@ async fn end_of_write_goes_to_recent_openssh_clients_only() {
     let mut raw = Raw::connect(Options::default()).await;
     raw.open(0).await;
     raw.exec(0).await;
-    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    raw.handle().end_of_write(ChannelId(0), false).await.unwrap();
     assert_eq!(raw.recv().await, request(0, b"eow@openssh.com", false));
 
     for client_id in [
@@ -880,7 +866,7 @@ async fn end_of_write_goes_to_recent_openssh_clients_only() {
         .await;
         raw.open(0).await;
         raw.exec(0).await;
-        raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+        raw.handle().end_of_write(ChannelId(0), false).await.unwrap();
         raw.handle().close(ChannelId(0)).await.unwrap();
         assert_eq!(raw.recv().await, message(CLOSE, &[0]));
     }
@@ -891,7 +877,7 @@ async fn end_of_write_goes_to_recent_openssh_clients_only() {
     raw.exec(0).await;
     raw.send(&message(EOF, &[0])).await;
     raw.saw("eof 0").await;
-    raw.handle().end_of_write(ChannelId(0)).await.unwrap();
+    raw.handle().end_of_write(ChannelId(0), false).await.unwrap();
     raw.handle().close(ChannelId(0)).await.unwrap();
     assert_eq!(raw.recv().await, message(CLOSE, &[0]));
 }
@@ -1183,28 +1169,32 @@ async fn a_stalling_client_is_disconnected_all_the_same() {
     }
 }
 
-/// An exit status sent through a handle follows the data sent before it,
-/// also where that was joined and the window took only a part.
+/// An exit status follows the data the window took and does not wait for the
+/// rest, which the end of the channel does.
 #[tokio::test]
-async fn an_exit_status_keeps_its_place_behind_joined_data() {
+async fn an_exit_status_does_not_wait_for_the_window() {
     let mut raw = Raw::connect(Options::default()).await;
-    raw.open_with(0, 0, 32768).await;
+    raw.open_with(0, 1, 32768).await;
     raw.exec(0).await;
     let handle = raw.handle();
-    handle.data(ChannelId(0), "a").await.unwrap();
-    raw.silent().await;
-    handle.data(ChannelId(0), "bcd").await.unwrap();
+    handle.data(ChannelId(0), "abc").await.unwrap();
+    handle.eof(ChannelId(0)).await.unwrap();
     handle.exit_status_request(ChannelId(0), 0).await.unwrap();
     handle.close(ChannelId(0)).await.unwrap();
-    for (window, data) in [(2, &["a", "b"][..]), (2, &["cd"])] {
-        raw.send(&message(WINDOW_ADJUST, &[0, window])).await;
-        for data in data {
-            let mut expected = message(DATA, &[0]);
-            encode_string(&mut expected, data.as_bytes());
-            assert_eq!(raw.recv().await, expected);
-        }
-    }
+    let shown = |data: &[u8]| {
+        let mut shown = message(DATA, &[0]);
+        encode_string(&mut shown, data);
+        shown
+    };
+    assert_eq!(raw.recv().await, shown(b"a"));
     assert_eq!(name_of(&raw.recv().await[5..]), b"exit-status");
+    raw.silent().await;
+    // sshd finds the end of the output only while the window is open.
+    raw.send(&message(WINDOW_ADJUST, &[0, 2])).await;
+    assert_eq!(raw.recv().await, shown(b"bc"));
+    raw.silent().await;
+    raw.send(&message(WINDOW_ADJUST, &[0, 1])).await;
+    assert_eq!(raw.recv().await, message(EOF, &[0]));
     assert_eq!(raw.recv().await, message(CLOSE, &[0]));
 }
 
@@ -1270,29 +1260,6 @@ async fn a_window_adjustment_up_to_the_limit_is_taken() {
     assert_eq!(raw.open(1).await, 1);
     raw.send(&message(WINDOW_ADJUST, &[channel, 1])).await;
     raw.ended().await;
-}
-
-/// Data is joined up to the largest packet sshd sends and no further.
-#[tokio::test]
-async fn joined_data_fills_a_packet() {
-    for (second, packets) in [(20_000, vec![32_768]), (20_001, vec![12_768, 20_001])] {
-        let mut raw = Raw::connect(Options::default()).await;
-        raw.open_with(0, 0, 65_536).await;
-        raw.exec(0).await;
-        let handle = raw.handle();
-        let send = |len: usize| handle.data(ChannelId(0), vec![b'x'; len]);
-        // Without a window this is held, and the rest waits in the queue.
-        send(1).await.unwrap();
-        raw.silent().await;
-        send(12_768).await.unwrap();
-        send(second).await.unwrap();
-        raw.send(&message(WINDOW_ADJUST, &[0, 1 << 20])).await;
-        for len in [1].into_iter().chain(packets) {
-            let packet = raw.recv().await;
-            assert_eq!(packet[0], DATA);
-            assert_eq!(BigEndian::read_u32(&packet[5..9]), len);
-        }
-    }
 }
 
 /// A client whose first line is no identification, or that of another

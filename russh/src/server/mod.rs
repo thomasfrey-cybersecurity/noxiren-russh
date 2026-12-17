@@ -179,10 +179,25 @@ pub struct Config {
     /// - the client's `SSH_MSG_CHANNEL_CLOSE` is not answered by russh:
     ///   [`Handler::channel_close`] is called and the application closes the
     ///   channel when its program ended. The application closes every channel
-    ///   exactly once, as its last message for it, and grants no window after
-    ///   it, since the number is used again. One that was written to through
-    ///   a [`Handle`] is closed through the same handle: a message still in
-    ///   its queue would go to the next channel with the number;
+    ///   exactly once, as its last message for it but for the window it
+    ///   grants until [`Handler::channel_close`], since the number is used
+    ///   again. One that was written to through a [`Handle`] is closed
+    ///   through the same handle: a message still in its queue would go to
+    ///   the next channel with the number;
+    /// - output waits in its channel until everything the client sent before
+    ///   was handled, and goes out in the packets of sshd: what gathered is
+    ///   joined, standard output goes before standard error, and the end of
+    ///   file and the close follow when nothing waits. Only what writes to a
+    ///   channel of which 64 KiB wait is held up ([`Handle::data`]);
+    /// - how a program ended does not wait for output the client's window has
+    ///   no room for, and input that comes after it is counted and dropped
+    ///   ([`Handler::channel_message_ignored`]): the application grants window
+    ///   for it as for input a program read;
+    /// - after the client's `eow@openssh.com`, which
+    ///   [`Handler::request_other`] gets, no more data is sent on the channel
+    ///   and no end of file;
+    /// - the connection ends by dropping the stream, without
+    ///   `AsyncWrite::poll_shutdown`;
     /// - the application answers the client's channel opens in the handler
     ///   method, before it returns: whatever comes for the channel before the
     ///   answer is ignored. sshd ignores data for a channel still connecting,
@@ -207,7 +222,7 @@ pub struct Config {
     ///   extended data and the data of a session whose window was never
     ///   opened ([`ChannelOpenHandle::accept_with_window`]) or of a packet
     ///   above the maximum are dropped, data after the client's end of file is
-    ///   counted and dropped, and data past the window ends the connection
+    ///   counted and dropped, and other data past the window ends the connection
     ///   once it exceeds a tenth of [`Config::window_size`].
     pub openssh_connection: bool,
 }
@@ -1265,10 +1280,10 @@ pub trait Handler: Sized {
     /// that does not exist, and channel data sshd drops. It is also called for
     /// a channel request that sshd refuses without a look at it, before it is
     /// refused: one that starts or prepares a program where one was started
-    /// already, a malformed `signal`, and any for a channel that is no
-    /// session. `channel` is the
-    /// number the message names and `message` the whole message as it came,
-    /// its type first.
+    /// already, a malformed `signal`, any for a channel that is no session,
+    /// and any sent along with the client's close. `channel` is the number the
+    /// message names and `message` the whole message as it came, its type
+    /// first.
     #[allow(unused_variables)]
     fn channel_message_ignored(
         &mut self,
@@ -1593,6 +1608,7 @@ where
         disconnect_sender,
         channel_buffer_size: config.channel_buffer_size,
         window_grants: server::session::WindowGrants::default(),
+        rooms: Default::default(),
     };
 
     let common = match read_ssh_id(config, &mut stream).await? {

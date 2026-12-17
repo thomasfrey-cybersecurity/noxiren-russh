@@ -28,10 +28,27 @@ use show::text;
 const RECORDED: &str = include_str!("openssh_10.0p1.txt");
 
 /// Probes this server answers differently, and why that stays.
-const DIFFERENT: &[(&str, &str)] = &[];
-
-/// Probes this server does not answer as sshd yet.
-const PENDING: &str = include_str!("pending.txt");
+const DIFFERENT: &[(&str, &str)] = &[
+    (
+        "compressed, large messages",
+        "a message may not inflate to more than 256 KiB; sshd goes up to 128 MiB, \
+         which is too much for what one packet costs the client",
+    ),
+    (
+        "channel, input past a program's end",
+        "the application grants window for input nobody reads as it comes, sshd \
+         with whatever wakes it next",
+    ),
+    ("channel, in one piece, a PING and a fatal message", "each message is answered before the next is read"),
+    ("channel, in one piece, a request and a disconnect", "each message is answered before the next is read"),
+    ("channel, in one piece, a request and a fatal message", "each message is answered before the next is read"),
+    ("channel, in one piece, close and a request", "each message is answered before the next is read"),
+    ("channel, in one piece, close and data", "each message is answered before the next is read"),
+    ("channel, in one piece, close and open", "each message is answered before the next is read"),
+    ("channel, in one piece, close twice", "each message is answered before the next is read"),
+    ("channel, in one piece, close, a global request and open", "each message is answered before the next is read"),
+    ("channel, in one piece, open and a fatal message", "each message is answered before the next is read"),
+];
 
 /// How far a connection has come before a probe's first step.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,12 +207,10 @@ async fn this_server_answers_as_sshd() {
         .buffer_unordered(256)
         .collect()
         .await;
-    let pending = std::env::var("PENDING").unwrap_or_else(|_| PENDING.to_owned());
     let mut wrong = String::new();
     let mut count = 0;
     for (name, same, answers, expected) in outcomes {
-        let accepted = DIFFERENT.iter().any(|(different, _)| *different == name)
-            || pending.lines().any(|pending| pending == name);
+        let accepted = DIFFERENT.iter().any(|(different, _)| *different == name);
         if same == accepted {
             count += 1;
             wrong.push_str(&format!("{name}\n  here {answers:#?}\n  sshd {expected:#?}\n"));

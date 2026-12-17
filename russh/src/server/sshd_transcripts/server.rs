@@ -170,6 +170,9 @@ struct Input {
 /// What the kernel's pipe to a program holds.
 const PIPE: usize = 65536;
 
+/// The window of a program.
+const WINDOW: u32 = 1 << 21;
+
 #[derive(Default)]
 struct Running {
     input: Arc<Input>,
@@ -177,6 +180,17 @@ struct Running {
     /// Taken by the program and not granted again yet.
     taken: u32,
     over: Arc<Mutex<bool>>,
+}
+
+impl Running {
+    /// `channel_check_window`
+    fn grant(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), crate::Error> {
+        let window = session.window_size(&channel);
+        if self.taken > 0 && (WINDOW - window > 3 * 32768 || window < WINDOW / 2) {
+            session.grant_window(channel, std::mem::take(&mut self.taken))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -219,7 +233,8 @@ async fn program(
             let _ = handle.exit_signal_request(channel, signal, false, none(), none()).await;
         }
     }
-    let _ = handle.end_of_write(channel).await;
+    let left = *input.unread.lock().unwrap() > 0;
+    let _ = handle.end_of_write(channel, left).await;
     let _ = handle.close(channel).await;
 }
 
@@ -445,7 +460,7 @@ impl Handler for Account {
         let input = running.input.clone();
         let over = running.over.clone();
         self.programs.insert(channel, running);
-        session.grant_window(channel, 1 << 21)?;
+        session.grant_window(channel, WINDOW)?;
         session.channel_success(channel)?;
         tokio::spawn(program(session.handle(), channel, command, input, over));
         Ok(())
@@ -575,10 +590,23 @@ impl Handler for Account {
         };
         running.taken += taken as u32;
         // `channel_check_window`
-        if running.taken > 3 * 32768 {
-            session.grant_window(channel, std::mem::take(&mut running.taken))?;
+        running.grant(channel, session)
+    }
+
+    async fn channel_message_ignored(
+        &mut self,
+        channel: u32,
+        message: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut programs = self.programs.iter_mut();
+        let Some((id, running)) = programs.find(|(id, _)| id.number() == channel) else {
+            return Ok(());
+        };
+        if message[0] == crate::msg::CHANNEL_DATA {
+            running.taken += message.len() as u32 - 9;
         }
-        Ok(())
+        running.grant(*id, session)
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, _: &mut Session) -> Result<(), Self::Error> {

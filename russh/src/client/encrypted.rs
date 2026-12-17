@@ -927,10 +927,10 @@ impl Session {
                     local_close_sent: false,
                     peer_close_received: false,
                     program: crate::Program::Unknown,
-session: true,
+                    session: true,
                     window_exceeded: 0,
                     peer_eof_received: false,
-                    takes_no_packets: false,
+                    output: None,
                 };
 
                 let (channel, channel_ref) = Channel::new(

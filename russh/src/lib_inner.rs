@@ -59,6 +59,7 @@ macro_rules! push_packet {
     }};
 }
 
+pub(crate) mod channel_output;
 mod channels;
 pub use channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelStream, ChannelWriteHalf};
 
@@ -511,6 +512,8 @@ pub(crate) enum Program {
     /// The channel was accepted without a window, and has none yet.
     NotStarted,
     Started,
+    /// The client was told how it ended.
+    Ended,
 }
 
 /// The parameters of a channel.
@@ -550,10 +553,9 @@ pub(crate) struct ChannelParams {
     window_exceeded: u32,
     /// Whether the peer's `SSH_MSG_CHANNEL_EOF` arrived.
     peer_eof_received: bool,
-    /// Whether the peer announced a maximum packet size of zero, which
-    /// `server::Config::openssh_connection` accepts as sshd does: nothing is
-    /// ever sent to it, and what the application sends waits.
-    takes_no_packets: bool,
+    /// What is to be sent, with `server::Config::openssh_connection` instead
+    /// of `pending_data` and `pending_exit`.
+    output: Option<channel_output::Output>,
 }
 
 impl ChannelParams {

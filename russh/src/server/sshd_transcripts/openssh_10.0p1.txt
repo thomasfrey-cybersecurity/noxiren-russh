@@ -300,12 +300,20 @@ channel, a program behind a shut window
   CHANNEL_OPEN_CONFIRMATION 1 1 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 1 2097152; CHANNEL_SUCCESS 1; CHANNEL_DATA 1 "y\n"; CHANNEL_EOF 1; CHANNEL_REQUEST 1 "exit-status" 0 0; CHANNEL_REQUEST 1 "eow@openssh.com" 0; CHANNEL_CLOSE 1
   CHANNEL_DATA 0 "x\n"; CHANNEL_EOF 0; CHANNEL_CLOSE 0
   -
+channel, a program without output behind a shut window
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 3; CHANNEL_REQUEST 0 "eow@openssh.com" 0
+  -
+  CHANNEL_EOF 0; CHANNEL_CLOSE 0
 channel, both streams gather behind a shut window
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 0; CHANNEL_REQUEST 0 "eow@openssh.com" 0
   -
   CHANNEL_DATA 0 "a\nc\n"; CHANNEL_EXTENDED_DATA 0 1 "b\n"; CHANNEL_EOF 0; CHANNEL_CLOSE 0
 channel, close behind a shut window
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 0; CHANNEL_REQUEST 0 "eow@openssh.com" 0
+  -
+  CHANNEL_CLOSE 0
+channel, close of a program without output behind a shut window
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 3; CHANNEL_REQUEST 0 "eow@openssh.com" 0
   -
   CHANNEL_CLOSE 0
 channel, close, a byte behind it, after both's close
@@ -427,6 +435,11 @@ channel, end of file, a byte behind it, before a program
 channel, end of file, a byte behind it, to a program
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0
   DISCONNECT 2 "Invalid ieof message" ""; end
+  -
+channel, eow before errors behind a shut window
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 3; CHANNEL_REQUEST 0 "eow@openssh.com" 0
+  -
+  CHANNEL_CLOSE 0
   -
 channel, eow behind a shut window
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 5; CHANNEL_REQUEST 0 "eow@openssh.com" 0
@@ -579,9 +592,21 @@ channel, in one piece, a global request and a fatal message
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
   REQUEST_FAILURE; end
   -
+channel, in one piece, a request and a disconnect
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
+  end
+  -
 channel, in one piece, a request and a fatal message
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
   end
+  -
+channel, in one piece, a request and a message for no channel
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
+  CHANNEL_FAILURE 0; DISCONNECT 2 "oclose packet referred to nonexistent channel 7" ""; end
+  -
+channel, in one piece, a request, an unknown message and a fatal message
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
+  CHANNEL_FAILURE 0; UNIMPLEMENTED 4; end
   -
 channel, in one piece, close and a request
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768
@@ -649,6 +674,10 @@ channel, output gathers behind a small window
   -
   CHANNEL_DATA 0 "\nc"
   CHANNEL_DATA 0 "\n"; CHANNEL_EOF 0; CHANNEL_CLOSE 0
+channel, output that fills the window
+  CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_DATA 0 "x\n"; CHANNEL_REQUEST 0 "exit-status" 0 0; CHANNEL_REQUEST 0 "eow@openssh.com" 0
+  -
+  CHANNEL_EOF 0; CHANNEL_CLOSE 0
 channel, packets of 0
   CHANNEL_OPEN_CONFIRMATION 0 0 window 0 packet 32768; CHANNEL_WINDOW_ADJUST 0 2097152; CHANNEL_SUCCESS 0; CHANNEL_REQUEST 0 "exit-status" 0 0; CHANNEL_REQUEST 0 "eow@openssh.com" 0
   -

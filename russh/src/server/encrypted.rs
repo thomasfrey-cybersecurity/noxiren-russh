@@ -76,7 +76,15 @@ fn screen_request(
         ensure_end(&r)?;
         return Ok(Screened::Pass);
     }
-    let started = channel.program == crate::Program::Started;
+    let started = matches!(
+        channel.program,
+        crate::Program::Started | crate::Program::Ended
+    );
+    // sshd forgets the channel only after everything the client sent with its
+    // close.
+    if channel.peer_close_received && channel.pending_close {
+        return Ok(Screened::RefuseRequest(id, wants_reply));
+    }
     if !channel.session || (started && BEFORE_A_PROGRAM.contains(&name)) {
         return Ok(Screened::RefuseRequest(id, wants_reply));
     }
@@ -3105,6 +3113,7 @@ mod tests {
             disconnect_sender,
             channel_buffer_size: config.channel_buffer_size,
             window_grants: Default::default(),
+            rooms: Default::default(),
         };
 
         Session {
@@ -4234,7 +4243,10 @@ impl Session {
                 }
                 let is_rekeying = self.output_held();
                 let common = &mut self.common;
-                if let Some(enc) = common.encrypted.as_mut() {
+                // With `openssh_connection`, the data goes out in its turn.
+                if let Some(enc) = common.encrypted.as_mut()
+                    && !openssh
+                {
                     new_size -= enc.flush_pending_with_writer(
                         &mut common.packet_writer,
                         channel_num,
@@ -4878,10 +4890,10 @@ impl Session {
             local_close_sent: false,
             peer_close_received: false,
             program: crate::Program::Unknown,
-session: matches!(msg.typ, ChannelType::Session),
+            session: matches!(msg.typ, ChannelType::Session),
             window_exceeded: 0,
             peer_eof_received: false,
-            takes_no_packets: openssh && msg.recipient_maximum_packet_size == 0,
+            output: None,
         };
 
         let (channel, channel_ref) = Channel::new(
@@ -4931,6 +4943,13 @@ session: matches!(msg.typ, ChannelType::Session),
         data: &[u8],
     ) -> Result<(), H::Error> {
         debug!("handler.request_other {channel:?}");
+        if self.common.config.openssh_connection
+            && name == b"eow@openssh.com"
+            && let Some(channel) = channel
+            && let Some(enc) = self.common.encrypted.as_mut()
+        {
+            enc.shut_output(channel);
+        }
         let success = handler.request_other(channel, name, data, self).await?;
         if let Some(channel) = channel {
             if success {

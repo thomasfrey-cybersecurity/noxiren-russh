@@ -453,6 +453,9 @@ impl Encrypted {
             if ch.local_close_sent || ch.pending_close || ch.peer_close_received {
                 return Ok(());
             }
+            if ch.end_output() {
+                return Ok(());
+            }
             // Before the peer confirmed the channel we do not know its number.
             if !ch.pending_data.is_empty() || !ch.confirmed {
                 ch.pending_eof = true;
@@ -473,7 +476,7 @@ impl Encrypted {
             if ch.local_close_sent {
                 return Ok(());
             }
-            if !ch.pending_data.is_empty() || !ch.confirmed {
+            if ch.output.is_some() || !ch.pending_data.is_empty() || !ch.confirmed {
                 ch.pending_close = true;
                 return Ok(());
             }
@@ -527,10 +530,16 @@ impl Encrypted {
         if std::mem::replace(&mut ch.peer_close_received, true) {
             return Ok(false);
         }
+        let eof_owed = ch.end_of_output_seen();
+        ch.drop_output();
         ch.pending_data.clear();
         ch.pending_exit.clear();
         ch.pending_eof = false;
-        if std::mem::take(&mut ch.pending_close) {
+        let close = std::mem::take(&mut ch.pending_close);
+        if eof_owed {
+            self.byte(channel, msg::CHANNEL_EOF)?;
+        }
+        if close {
             self.close(channel)?;
         }
         Ok(true)
@@ -622,7 +631,7 @@ impl Encrypted {
             return InputUse::Drop;
         };
         let len = u32::try_from(len).unwrap_or(u32::MAX);
-        if channel.peer_eof_received {
+        if channel.peer_eof_received || channel.program == crate::Program::Ended {
             channel.sender_window_size = channel.sender_window_size.saturating_sub(len);
             return InputUse::Drop;
         }
@@ -656,14 +665,14 @@ impl Encrypted {
     }
 
     /// Whether `eow@openssh.com` may go out on `channel`: sshd sends it while
-    /// the client's input to the program is open.
-    pub(crate) fn may_end_write(&self, channel: ChannelId) -> bool {
+    /// the client's input to the program is open, and after its end if the
+    /// program left some of it unread (`input_left`).
+    pub(crate) fn may_end_write(&self, channel: ChannelId, input_left: bool) -> bool {
         self.channels.get(&channel).is_some_and(|channel| {
             channel.confirmed
                 && !channel.local_close_sent
                 && !channel.pending_close
-                && !channel.peer_close_received
-                && !channel.peer_eof_received
+                && (input_left || !(channel.peer_close_received || channel.peer_eof_received))
         })
     }
 
@@ -678,7 +687,8 @@ impl Encrypted {
         }
         if let Some(channel) = self.channels.get_mut(&channel) {
             if !channel.confirmed
-                || channel.pending_close
+                // sshd grants until its close is sent.
+                || (channel.pending_close && channel.output.is_none())
                 || channel.local_close_sent
                 || channel.peer_close_received
             {
@@ -851,7 +861,7 @@ impl Encrypted {
 
     pub fn has_pending_data(&self, channel: ChannelId) -> bool {
         if let Some(channel) = self.channels.get(&channel) {
-            !channel.pending_data.is_empty()
+            channel.has_pending_data()
         } else {
             false
         }
@@ -860,12 +870,12 @@ impl Encrypted {
     pub(crate) fn has_any_pending_data(&self) -> bool {
         self.channels
             .values()
-            .any(|channel| !channel.pending_data.is_empty())
+            .any(crate::ChannelParams::has_pending_data)
     }
 
     fn has_sendable_data(&self) -> bool {
         self.channels.values().any(|channel| {
-            channel.pending_data.front().is_some_and(|(buf, _, from)| {
+            channel.has_sendable_output() || channel.pending_data.front().is_some_and(|(buf, _, from)| {
                 *from >= buf.len()
                     || (channel.recipient_window_size > 0
                         && channel.recipient_maximum_packet_size > 0)
@@ -895,9 +905,6 @@ impl Encrypted {
         let buf_len = buf.len();
         let max_packet_size = channel.recipient_maximum_packet_size as usize;
         if max_packet_size == 0 {
-            if channel.takes_no_packets {
-                return Ok(0);
-            }
             return Err(crate::Error::Inconsistent);
         }
         let packet_count = buf_len.div_ceil(max_packet_size);
@@ -973,9 +980,6 @@ impl Encrypted {
         let buf_len = buf.len();
         let max_packet_size = channel.recipient_maximum_packet_size as usize;
         if max_packet_size == 0 {
-            if channel.takes_no_packets {
-                return Ok(0);
-            }
             return Err(crate::Error::Inconsistent);
         }
         let packet_count = buf_len.div_ceil(max_packet_size);
@@ -1084,6 +1088,10 @@ impl Encrypted {
         if channel.local_close_sent || channel.pending_close || channel.peer_close_received {
             return Ok(());
         }
+        if channel.output.is_some() {
+            self.push_output(id, ext, buf0, None);
+            return Ok(());
+        }
         if !channel.pending_data.is_empty() || is_rekeying {
             channel.pending_data.push_back((buf0, ext, 0));
             return Ok(());
@@ -1110,7 +1118,7 @@ impl Encrypted {
 
     /// Seal the messages waiting in `write`, which must not happen during a
     /// key exchange: `write` holds connection layer messages.
-    fn seal_waiting(&mut self, writer: &mut PacketWriter) -> Result<(), crate::Error> {
+    pub(crate) fn seal_waiting(&mut self, writer: &mut PacketWriter) -> Result<(), crate::Error> {
         while self.write_cursor < self.write.len() {
             // Read a single packet, encrypt and send it.
             #[allow(clippy::indexing_slicing)] // length checked
@@ -1210,10 +1218,10 @@ impl Encrypted {
                     local_close_sent: false,
                     peer_close_received: false,
                     program: crate::Program::Unknown,
-session: true,
+                    session: true,
                     window_exceeded: 0,
                     peer_eof_received: false,
-                    takes_no_packets: false,
+                    output: None,
                 });
                 return ChannelId(self.last_channel_id.0);
             }
@@ -1362,10 +1370,10 @@ mod tests {
             local_close_sent: false,
             peer_close_received: false,
             program: crate::Program::Unknown,
-session: true,
+                    session: true,
             window_exceeded: 0,
             peer_eof_received: false,
-            takes_no_packets: false,
+            output: None,
         }
     }
 
@@ -1424,10 +1432,10 @@ session: true,
             local_close_sent: false,
             peer_close_received: false,
             program: crate::Program::Unknown,
-session: true,
+                    session: true,
             window_exceeded: 0,
             peer_eof_received: false,
-            takes_no_packets: false,
+            output: None,
         }
     }
 

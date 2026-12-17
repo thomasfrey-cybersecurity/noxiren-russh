@@ -1,0 +1,363 @@
+//! What a server's channel sends, in the order and the packets of sshd
+//! (`server::Config::openssh_connection`).
+//!
+//! sshd reads what a program wrote into a buffer for each channel and stream,
+//! and takes packets from it when it is the channel's turn: once for each
+//! round of its event loop, after it handled everything the client sent
+//! before. So what gathered while the client's window was shut goes out in as
+//! few packets as it fits into, standard output before standard error, and the
+//! end of file and the close of the channel follow when the buffers are empty.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use bytes::{Buf, Bytes, BytesMut};
+use ssh_encoding::Encode;
+use tokio::sync::Semaphore;
+
+use crate::session::Encrypted;
+use crate::sshbuffer::PacketWriter;
+use crate::{ChannelId, ChannelParams, Error, msg};
+
+/// How many bytes wait in a channel before the program that writes them does:
+/// what a pipe of Linux holds.
+pub(crate) const ROOM: usize = 64 * 1024;
+
+/// Room taken in a channel, given back when this is dropped.
+#[derive(Debug)]
+pub struct Room {
+    of: Arc<Semaphore>,
+    bytes: usize,
+}
+
+impl Room {
+    /// Give back all but `bytes`.
+    fn shrink(&mut self, bytes: usize) {
+        self.of.add_permits(self.bytes.saturating_sub(bytes));
+        self.bytes = self.bytes.min(bytes);
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.shrink(0);
+    }
+}
+
+/// One stream of a channel: its data, or extended data of one type.
+#[derive(Debug)]
+struct Stream {
+    ext: Option<u32>,
+    waiting: BytesMut,
+    /// The room what waits takes up.
+    room: Room,
+    /// How much of what waits was sent without asking for room.
+    unmetered: usize,
+}
+
+impl Stream {
+    /// `size` bytes were sent.
+    fn sent(&mut self, size: usize) {
+        self.waiting.advance(size);
+        let left = self.waiting.len();
+        self.unmetered = self.unmetered.min(left);
+        self.room.shrink(left);
+        if left == 0 {
+            self.waiting = BytesMut::new();
+        }
+    }
+}
+
+/// What a channel has to send.
+#[derive(Debug)]
+pub(crate) struct Output {
+    /// Standard output first.
+    streams: Vec<Stream>,
+    /// The client reads no more data (`eow@openssh.com`): none is sent, and
+    /// no end of file.
+    shut: bool,
+    eof_sent: bool,
+    room: Arc<Semaphore>,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            streams: Vec::new(),
+            shut: false,
+            eof_sent: false,
+            room: Arc::new(Semaphore::new(ROOM)),
+        }
+    }
+
+    fn push(&mut self, ext: Option<u32>, data: Bytes, room: Option<Room>) {
+        let for_another = |room: &Room| !Arc::ptr_eq(&room.of, &self.room);
+        if data.is_empty()
+            || (self.shut && ext.is_none())
+            // Written for the channel that had this number before.
+            || room.as_ref().is_some_and(for_another)
+        {
+            return;
+        }
+        let place = match self.streams.iter().position(|stream| stream.ext == ext) {
+            Some(place) => place,
+            None => {
+                let place = if ext.is_none() { 0 } else { self.streams.len() };
+                self.streams.insert(
+                    place,
+                    Stream {
+                        ext,
+                        waiting: BytesMut::new(),
+                        room: Room {
+                            of: self.room.clone(),
+                            bytes: 0,
+                        },
+                        unmetered: 0,
+                    },
+                );
+                place
+            }
+        };
+        let Some(stream) = self.streams.get_mut(place) else {
+            return;
+        };
+        stream.waiting.extend_from_slice(&data);
+        match room {
+            None => stream.unmetered += data.len(),
+            Some(mut room) => stream.room.bytes += std::mem::take(&mut room.bytes),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.streams.iter().all(|stream| stream.waiting.is_empty())
+    }
+
+    fn unmetered(&self) -> usize {
+        self.streams.iter().map(|stream| stream.unmetered).sum()
+    }
+
+    /// Standard output that waits.
+    fn data_len(&self) -> usize {
+        let data = self.streams.iter().find(|stream| stream.ext.is_none());
+        data.map_or(0, |stream| stream.waiting.len())
+    }
+}
+
+/// The room for output of each channel, for those who write it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rooms(Arc<Mutex<HashMap<ChannelId, Weak<Semaphore>>>>);
+
+impl Rooms {
+    /// Wait until the channel has room for `len` bytes, or for all it holds.
+    /// `None` for a channel without a limit.
+    pub(crate) async fn take(&self, id: ChannelId, len: usize) -> Option<Room> {
+        let of = {
+            let rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            rooms.get(&id)?.upgrade()?
+        };
+        let bytes = len.min(ROOM);
+        of.acquire_many(u32::try_from(bytes).ok()?).await.ok()?.forget();
+        Some(Room { of, bytes })
+    }
+
+    /// Give `channel`, whose number is `id`, output of this kind.
+    pub(crate) fn give(&self, id: ChannelId, channel: &mut ChannelParams) {
+        let output = Output::new();
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        rooms.retain(|_, room| room.strong_count() > 0);
+        rooms.insert(id, Arc::downgrade(&output.room));
+        channel.output = Some(output);
+    }
+}
+
+impl ChannelParams {
+    /// Something is to be sent when it is the channel's turn.
+    fn has_a_turn(&self) -> bool {
+        self.confirmed
+            && self.output.is_some()
+            && (self.pending_eof || self.pending_close || self.has_pending_data())
+    }
+
+    /// Output waits that the client takes.
+    pub(crate) fn has_sendable_output(&self) -> bool {
+        self.confirmed
+            && self.recipient_window_size > 0
+            && self.recipient_maximum_packet_size > 0
+            && self.output.as_ref().is_some_and(|output| !output.is_empty())
+    }
+
+    /// Send a packet of each stream, and what follows the last. Returns how
+    /// much data was sent.
+    fn take_turn(&mut self, writer: &mut PacketWriter, limit: usize) -> Result<usize, Error> {
+        let Some(output) = &mut self.output else {
+            return Ok(0);
+        };
+        let mut sent = 0;
+        for stream in &mut output.streams {
+            let size = (self.recipient_window_size.min(self.recipient_maximum_packet_size) as usize)
+                .min(stream.waiting.len());
+            let Some(data) = stream.waiting.get(..size).filter(|data| !data.is_empty()) else {
+                continue;
+            };
+            if writer.buffered() >= limit {
+                return Ok(sent);
+            }
+            writer.write_packet(|packet| {
+                match stream.ext {
+                    None => {
+                        packet.push(msg::CHANNEL_DATA);
+                        self.recipient_channel.encode(packet)?;
+                    }
+                    Some(ext) => {
+                        packet.push(msg::CHANNEL_EXTENDED_DATA);
+                        self.recipient_channel.encode(packet)?;
+                        ext.encode(packet)?;
+                    }
+                }
+                data.encode(packet)?;
+                Ok(())
+            })?;
+            self.recipient_window_size -= size as u32;
+            stream.sent(size);
+            sent += size;
+        }
+        // sshd reads what the program wrote, and finds its end, only while the
+        // window is open. It does not wait for that where the client reads no
+        // more standard output.
+        let shut_window = self.recipient_window_size == 0;
+        let waits = !output.is_empty() || (self.pending_eof && shut_window);
+        if waits && !(output.shut && self.pending_close && shut_window) {
+            return Ok(sent);
+        }
+        if std::mem::take(&mut self.pending_eof) {
+            output.eof_sent = true;
+            writer.write_packet(|packet| {
+                packet.push(msg::CHANNEL_EOF);
+                Ok(self.recipient_channel.encode(packet)?)
+            })?;
+        }
+        if std::mem::take(&mut self.pending_close) {
+            self.local_close_sent = true;
+            output.streams.clear();
+            writer.write_packet(|packet| {
+                packet.push(msg::CHANNEL_CLOSE);
+                Ok(self.recipient_channel.encode(packet)?)
+            })?;
+        }
+        Ok(sent)
+    }
+}
+
+impl Encrypted {
+    /// Keep `data` until it is the channel's turn.
+    pub(crate) fn push_output(
+        &mut self,
+        id: ChannelId,
+        ext: Option<u32>,
+        data: Bytes,
+        room: Option<Room>,
+    ) {
+        if let Some(channel) = self.channels.get_mut(&id)
+            && !channel.local_close_sent
+            && !channel.pending_close
+            && !channel.peer_close_received
+            && let Some(output) = &mut channel.output
+        {
+            output.push(ext, data, room);
+        }
+    }
+
+    /// Give every channel its turn, in the order of their numbers, until
+    /// nothing more goes out or `writer` holds `output_limit` bytes.
+    pub(crate) fn send_output(&mut self, writer: &mut PacketWriter) -> Result<usize, Error> {
+        let mut waiting: Vec<ChannelId> = self
+            .channels
+            .iter()
+            .filter(|(_, channel)| channel.has_a_turn())
+            .map(|(id, _)| *id)
+            .collect();
+        waiting.sort_unstable();
+        self.send_output_of(writer, &waiting)
+    }
+
+    /// As [`Self::send_output`], for the channels `ids`. Returns how much data
+    /// was sent.
+    pub(crate) fn send_output_of(
+        &mut self,
+        writer: &mut PacketWriter,
+        ids: &[ChannelId],
+    ) -> Result<usize, Error> {
+        // What waits in `write` goes first.
+        self.seal_waiting(writer)?;
+        let mut total = 0;
+        loop {
+            let mut sent = 0;
+            for id in ids {
+                let Some(channel) = self.channels.get_mut(id) else {
+                    continue;
+                };
+                sent += channel.take_turn(writer, self.output_limit)?;
+                if channel.local_close_sent && channel.peer_close_received {
+                    self.channels.remove(id);
+                }
+            }
+            total += sent;
+            if sent == 0 {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// The client reads no more data from the channel. An end of file that
+    /// sshd has seen stays: it reads no further than the window lets out.
+    pub(crate) fn shut_output(&mut self, id: ChannelId) {
+        if let Some(channel) = self.channels.get_mut(&id)
+            && !channel.end_of_output_seen()
+            && let Some(output) = &mut channel.output
+        {
+            output.shut = true;
+            output.streams.retain(|stream| stream.ext.is_some());
+            channel.pending_eof = false;
+        }
+    }
+
+    /// Whether more than [`ROOM`] waits that nobody asked for room for.
+    pub(crate) fn too_much_output(&self) -> bool {
+        let outputs = self.channels.values().filter_map(|channel| channel.output.as_ref());
+        outputs.map(Output::unmetered).sum::<usize>() > ROOM
+    }
+}
+
+impl ChannelParams {
+    /// Whether sshd would have read the end of the program's output, which
+    /// follows what still waits: it reads no more than the window lets out.
+    pub(crate) fn end_of_output_seen(&self) -> bool {
+        self.pending_eof
+            && self.output.as_ref().is_some_and(|output| {
+                output.data_len() < self.recipient_window_size as usize
+            })
+    }
+
+    pub(crate) fn has_pending_data(&self) -> bool {
+        !self.pending_data.is_empty()
+            || self.output.as_ref().is_some_and(|output| !output.is_empty())
+    }
+
+    /// The client takes nothing more.
+    pub(crate) fn drop_output(&mut self) {
+        if let Some(output) = &mut self.output {
+            output.streams.clear();
+        }
+    }
+
+    /// Note that the application ended the channel's output. Returns false
+    /// if it is not for this module.
+    pub(crate) fn end_output(&mut self) -> bool {
+        let Some(output) = &self.output else {
+            return false;
+        };
+        self.pending_eof = !output.shut && !output.eof_sent;
+        true
+    }
+}

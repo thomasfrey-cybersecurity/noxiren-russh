@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, ch
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::channel_output::{Room, Rooms};
 use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
 use crate::kex::{KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
@@ -165,6 +166,15 @@ pub enum Msg {
     /// Tell an OpenSSH client that the channel takes no more input.
     EndOfWrite {
         id: ChannelId,
+        input_left: bool,
+    },
+    /// Data of a program, extended data if `ext` is its type, and the room
+    /// it takes up in the channel ([`Config::openssh_connection`]).
+    Output {
+        id: ChannelId,
+        ext: Option<u32>,
+        data: bytes::Bytes,
+        room: Option<Room>,
     },
 }
 
@@ -210,43 +220,52 @@ pub struct Handle {
     /// last applied queues a message, so the unbounded priority queue
     /// holds at most one grant per channel.
     pub(crate) window_grants: WindowGrants,
+    /// The room for output of each channel, with
+    /// [`Config::openssh_connection`].
+    pub(crate) rooms: Rooms,
 }
 
 /// Window grants waiting for the session, per channel.
 pub(crate) type WindowGrants = Arc<std::sync::Mutex<HashMap<ChannelId, u32>>>;
 
 impl Handle {
-    /// Send data to the session referenced by this handler.
+    /// Send data to the session referenced by this handler. With
+    /// [`Config::openssh_connection`] it waits while 64 KiB of the channel's
+    /// output wait for the client, as a program waits for a full pipe, and
+    /// never for another channel.
     pub async fn data(
         &self,
         id: ChannelId,
         data: impl Into<bytes::Bytes>,
     ) -> Result<(), bytes::Bytes> {
-        let data = data.into();
+        self.output(id, None, data.into()).await
+    }
+
+    async fn output(
+        &self,
+        id: ChannelId,
+        ext: Option<u32>,
+        data: bytes::Bytes,
+    ) -> Result<(), bytes::Bytes> {
+        let room = self.rooms.take(id, data.len()).await;
         self.sender
-            .send(Msg::Channel(id, ChannelMsg::Data { data }))
+            .send(Msg::Output { id, ext, data, room })
             .await
             .map_err(|e| match e.0 {
-                Msg::Channel(_, ChannelMsg::Data { data }) => data,
+                Msg::Output { data, .. } => data,
                 _ => unreachable!(),
             })
     }
 
-    /// Send data to the session referenced by this handler.
+    /// Send extended data to the session referenced by this handler, as
+    /// [`Self::data`].
     pub async fn extended_data(
         &self,
         id: ChannelId,
         ext: u32,
         data: impl Into<bytes::Bytes>,
     ) -> Result<(), bytes::Bytes> {
-        let data = data.into();
-        self.sender
-            .send(Msg::Channel(id, ChannelMsg::ExtendedData { ext, data }))
-            .await
-            .map_err(|e| match e.0 {
-                Msg::Channel(_, ChannelMsg::ExtendedData { data, .. }) => data,
-                _ => unreachable!(),
-            })
+        self.output(id, Some(ext), data.into()).await
     }
 
     /// Send EOF to the session referenced by this handler.
@@ -306,10 +325,12 @@ impl Handle {
     }
 
     /// Send `eow@openssh.com`, with which OpenSSH's sshd tells an OpenSSH
-    /// client that the program behind a channel reads no more input.
-    pub async fn end_of_write(&self, id: ChannelId) -> Result<(), ()> {
+    /// client that the program behind a channel reads no more input. Tell
+    /// with `input_left` whether the program left input unread: sshd sends it
+    /// then even after the client ended its input.
+    pub async fn end_of_write(&self, id: ChannelId, input_left: bool) -> Result<(), ()> {
         self.sender
-            .send(Msg::EndOfWrite { id })
+            .send(Msg::EndOfWrite { id, input_left })
             .await
             .map_err(|_| ())
     }
@@ -681,7 +702,7 @@ impl Session {
                 self.xon_xoff_request(id, client_can_do)?;
             }
             Msg::Channel(id, ChannelMsg::ExitStatus { exit_status }) => {
-                self.exit_request(id, &Exit::Status(exit_status), true)?;
+                self.exit_request(id, &Exit::Status(exit_status))?;
             }
             Msg::Channel(
                 id,
@@ -693,7 +714,7 @@ impl Session {
                 },
             ) => {
                 let exit = Exit::Signal(signal_name, core_dumped, &error_message, &lang_tag);
-                self.exit_request(id, &exit, true)?;
+                self.exit_request(id, &exit)?;
             }
             Msg::Channel(id, ChannelMsg::WindowAdjusted { new_size }) => {
                 debug!("window adjusted to {new_size:?} for channel {id:?}");
@@ -777,8 +798,7 @@ impl Session {
                 description,
                 language_tag,
             } => {
-                self.common
-                    .disconnect(reason, &description, &language_tag)?;
+                self.disconnect(reason, &description, &language_tag)?;
             }
             Msg::ChannelOpenReply { pending, result } => {
                 self.finalize_channel_open_reply(pending, result)?;
@@ -794,8 +814,19 @@ impl Session {
                     self.grant_window(id, bytes)?;
                 }
             }
-            Msg::EndOfWrite { id } => {
-                self.end_of_write(id)?;
+            Msg::EndOfWrite { id, input_left } => {
+                self.end_of_write(id, input_left)?;
+            }
+            Msg::Output { id, ext, data, room: Some(room) } => {
+                if let Some(enc) = self.common.encrypted.as_mut() {
+                    enc.push_output(id, ext, data, Some(room));
+                }
+            }
+            Msg::Output { id, ext: None, data, room: None } => {
+                self.data(id, data)?;
+            }
+            Msg::Output { id, ext: Some(ext), data, room: None } => {
+                self.extended_data(id, ext, data)?;
             }
             other => {
                 // should be unreachable, since the receiver only gets
@@ -856,14 +887,19 @@ impl Session {
                 self.leaving = Some(Leaving::new(message, &self.receiver));
             }
             if !self.output_held() {
-                // Channel data the held-output limit left pending goes out
-                // now that what was held is written.
-                if self.common.has_any_pending_data()
-                    && let Some(enc) = self.common.encrypted.as_mut()
-                {
-                    enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
+                if self.common.config.openssh_connection {
+                    self.take_queued()?;
+                    self.send_output()?;
+                } else {
+                    // Channel data the held-output limit left pending goes
+                    // out now that what was held is written.
+                    if self.common.has_any_pending_data()
+                        && let Some(enc) = self.common.encrypted.as_mut()
+                    {
+                        enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
+                    }
+                    self.take_queued()?;
                 }
-                self.take_queued()?;
             } else if self.common.encrypted.is_some() {
                 // What answers a channel open counts among the replies held
                 // until the key exchange is done.
@@ -1008,7 +1044,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.receiver.recv(), if !self.output_held() && !self.common.has_any_pending_data() => {
+                msg = self.receiver.recv(), if self.takes_messages() => {
                     // Channel open replies must be dispatched before any
                     // channel traffic queued after them: `msg` may be data for
                     // a channel whose confirmation is still sitting in the
@@ -1057,11 +1093,15 @@ impl Session {
             }
         }
         debug!("disconnected");
+        if self.common.config.openssh_connection {
+            // sshd is gone at once. What it left unread makes that a reset.
+            return Ok(());
+        }
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
-        if peer_left || self.common.config.openssh_connection {
+        if peer_left {
             // The client accepts nothing more (RFC 4253, section 11.1) and
-            // may never close its side. sshd is gone at once in any case.
+            // may never close its side.
             return Ok(());
         }
         let close_timer =
@@ -1108,19 +1148,13 @@ impl Session {
     /// producer that refills the queue meanwhile cannot grow it further,
     /// and at a number of messages, so that high-rate output can't starve
     /// client input (Ctrl+C, resize). Messages stay in the bounded receiver
-    /// once a peer's channel window is exhausted; the network is still read,
-    /// so a window adjustment can release the queued data.
+    /// once too much output waits (`takes_messages`); the network is still
+    /// read, so a window adjustment can release the queued data.
     fn take_queued(&mut self) -> Result<(), Error> {
         const MAX_MESSAGES_PER_BATCH: usize = 64;
 
-        if self.common.has_any_pending_data() {
-            return Ok(());
-        }
-        // With `openssh_connection`, the data of a channel queued back to
-        // back goes out as one piece.
-        let mut joined = Joined::default();
         for _ in 0..MAX_MESSAGES_PER_BATCH {
-            if self.common.output_full() {
+            if self.common.output_full() || !self.takes_messages() {
                 break;
             }
             // Only Empty/Disconnected end the drain; both mean "nothing
@@ -1135,24 +1169,24 @@ impl Session {
                     Err(_) => break,
                 },
             };
-            let ready = if self.common.config.openssh_connection {
-                joined.take(msg)
-            } else {
-                [Some(msg), None]
-            };
-            let mut dispatched = false;
-            for msg in ready.into_iter().flatten() {
-                self.dispatch_msg(msg)?;
-                dispatched = true;
-            }
-            if dispatched && self.common.has_any_pending_data() {
-                break;
-            }
-        }
-        if let Some(held) = joined.finish() {
-            self.dispatch_msg(held)?;
+            self.dispatch_msg(msg)?;
         }
         Ok(())
+    }
+
+    /// Whether the messages of the application are taken now. While a channel
+    /// has data that waits for the client's window they are not, with
+    /// [`Config::openssh_connection`] not while much waits that does not count
+    /// against the room in its channel ([`Handle::data`]).
+    fn takes_messages(&self) -> bool {
+        if self.output_held() {
+            return false;
+        }
+        if self.common.config.openssh_connection {
+            let enc = self.common.encrypted.as_ref();
+            return !enc.is_some_and(Encrypted::too_much_output);
+        }
+        !self.common.has_any_pending_data()
     }
 
     /// Note that a message of the application's queue was taken.
@@ -1348,6 +1382,12 @@ impl Session {
         let is_rekeying = self.output_held();
         let common = &mut self.common;
         if let Some(enc) = common.encrypted.as_mut() {
+            if common.config.openssh_connection {
+                if is_rekeying {
+                    return Ok(0);
+                }
+                return enc.send_output_of(&mut common.packet_writer, &[channel]);
+            }
             enc.flush_pending_with_writer(&mut common.packet_writer, channel, is_rekeying)
         } else {
             Ok(0)
@@ -1375,13 +1415,27 @@ impl Session {
         &self.common.config
     }
 
-    /// Sends a disconnect message.
+    /// Give every channel its turn to send, outside a key exchange (see
+    /// [`Config::openssh_connection`]).
+    fn send_output(&mut self) -> Result<(), Error> {
+        if !self.output_held()
+            && let Some(enc) = self.common.encrypted.as_mut()
+        {
+            enc.send_output(&mut self.common.packet_writer)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a disconnect message, behind the data that can go out.
     pub fn disconnect(
         &mut self,
         reason: Disconnect,
         description: &str,
         language_tag: &str,
     ) -> Result<(), Error> {
+        if !self.common.disconnected {
+            self.send_output()?;
+        }
         self.common.disconnect(reason, description, language_tag)
     }
 
@@ -1484,13 +1538,18 @@ impl Session {
 
     fn finalize_channel_open_reply(
         &mut self,
-        pending: PendingChannelOpen,
+        mut pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
         self.reserved_channels.remove(&pending.sender_channel);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
+                    if self.common.config.openssh_connection {
+                        self.sender
+                            .rooms
+                            .give(pending.sender_channel, &mut pending.channel_params);
+                    }
                     push_packet!(enc.write, {
                         msg::CHANNEL_OPEN_CONFIRMATION.encode(&mut enc.write)?;
                         pending.recipient_channel.encode(&mut enc.write)?;
@@ -1556,13 +1615,14 @@ impl Session {
 
     /// Send `eow@openssh.com` (see [`Handle::end_of_write`]): with
     /// [`Config::openssh_connection`] only to a recent OpenSSH client, as
-    /// sshd, and only while the client's input to the channel is open.
-    pub fn end_of_write(&mut self, channel: ChannelId) -> Result<(), Error> {
+    /// sshd, and only while the client's input to the channel is open or with
+    /// `input_left`.
+    pub fn end_of_write(&mut self, channel: ChannelId, input_left: bool) -> Result<(), Error> {
         if self.common.config.openssh_connection && !compat::recent_openssh(&self.common.remote_sshid) {
             return Ok(());
         }
         if let Some(ref mut enc) = self.common.encrypted
-            && enc.may_end_write(channel)
+            && enc.may_end_write(channel, input_left)
             && let Some(channel) = enc.channels.get(&channel)
         {
             push_packet!(enc.write, {
@@ -1702,16 +1762,14 @@ impl Session {
     }
 
     /// Send the exit status of a program, behind the data sent before it.
-    /// With [`Config::openssh_connection`] it goes out at once, as sshd
-    /// sends it, ahead of data that still waits for the client's window; one
-    /// sent through a [`Handle`] keeps its place in the handle's queue.
+    /// With [`Config::openssh_connection`] it does not wait for the client's
+    /// window, as sshd sends it: ahead of the data that does.
     pub fn exit_status_request(
         &mut self,
         channel: ChannelId,
         exit_status: u32,
     ) -> Result<(), Error> {
-        let queued = !self.common.config.openssh_connection;
-        self.exit_request(channel, &Exit::Status(exit_status), queued)
+        self.exit_request(channel, &Exit::Status(exit_status))
     }
 
     /// If the program was killed by a signal, send the details about the
@@ -1725,18 +1783,26 @@ impl Session {
         error_message: &str,
         language_tag: &str,
     ) -> Result<(), Error> {
-        let queued = !self.common.config.openssh_connection;
         let exit = Exit::Signal(signal, core_dumped, error_message, language_tag);
-        self.exit_request(channel, &exit, queued)
+        self.exit_request(channel, &exit)
     }
 
-    /// Tell the client how a program ended, behind the channel's data if
-    /// `queued`.
-    fn exit_request(&mut self, id: ChannelId, exit: &Exit<'_>, queued: bool) -> Result<(), Error> {
+    /// Tell the client how a program ended: behind the channel's data, with
+    /// [`Config::openssh_connection`] behind what of it can go out.
+    fn exit_request(&mut self, id: ChannelId, exit: &Exit<'_>) -> Result<(), Error> {
+        let openssh = self.common.config.openssh_connection;
+        let held = self.output_held();
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&id)
+            && openssh
+            && !held
+        {
+            enc.send_output_of(&mut self.common.packet_writer, &[id])?;
+        }
+        if let Some(ref mut enc) = self.common.encrypted
+            && let Some(channel) = enc.channels.get_mut(&id)
             && !channel.local_close_sent
         {
+            channel.program = crate::Program::Ended;
             assert!(channel.confirmed);
             let mut message = vec![msg::CHANNEL_REQUEST];
             channel.recipient_channel.encode(&mut message)?;
@@ -1755,10 +1821,10 @@ impl Session {
                     language_tag.encode(&mut message)?;
                 }
             }
-            if queued {
-                enc.exit_behind_data(id, message);
-            } else {
+            if openssh {
                 push_packet!(enc.write, enc.write.extend_from_slice(&message));
+            } else {
+                enc.exit_behind_data(id, message);
             }
         }
         Ok(())
@@ -1870,6 +1936,11 @@ impl Session {
                 self.common.config.window_size,
                 self.common.config.maximum_packet_size,
             );
+            if self.common.config.openssh_connection
+                && let Some(channel) = enc.channels.get_mut(&sender_channel)
+            {
+                self.sender.rooms.give(sender_channel, channel);
+            }
             push_packet!(enc.write, {
                 enc.write.push(msg::CHANNEL_OPEN);
                 kind.encode(&mut enc.write)?;
@@ -2120,6 +2191,7 @@ pub(crate) mod tests {
             disconnect_sender,
             channel_buffer_size: config.channel_buffer_size,
             window_grants: WindowGrants::default(),
+            rooms: Rooms::default(),
         };
 
         Session {
@@ -2731,10 +2803,10 @@ pub(crate) mod tests {
             local_close_sent: false,
             peer_close_received: false,
             program: crate::Program::Unknown,
-session: true,
+                    session: true,
             window_exceeded: 0,
             peer_eof_received: false,
-            takes_no_packets: false,
+            output: None,
         }
     }
 
@@ -3007,63 +3079,5 @@ session: true,
         assert_eq!(rekey_pending_bound(1024, 0), 2048);
         assert_eq!(rekey_pending_bound(1024, 5000), 10000);
         assert_eq!(rekey_pending_bound(u32::MAX, u64::MAX / 2 + 1), u64::MAX);
-    }
-}
-
-/// The most channel data joined into one piece: the packet `sshd` sends a
-/// session at most (`CHAN_SES_PACKET_DEFAULT`).
-const JOINED_MAX: usize = 32 * 1024;
-
-/// The data of one channel queued back to back, joined as `sshd` takes in
-/// one read what a command wrote to its pipe while `sshd` was busy
-/// ([`Config::openssh_connection`]).
-#[derive(Default)]
-struct Joined {
-    /// The channel, the stream (`None` for data, else the extended type)
-    /// and the pieces so far.
-    held: Option<(ChannelId, Option<u32>, Vec<bytes::Bytes>, usize)>,
-}
-
-impl Joined {
-    /// Takes `msg`: what goes out now, in order. Data is held to be
-    /// joined; what was held goes out before anything that is not joined
-    /// to it.
-    fn take(&mut self, msg: Msg) -> [Option<Msg>; 2] {
-        let (id, ext, data) = match msg {
-            Msg::Channel(id, ChannelMsg::Data { data }) => (id, None, data),
-            Msg::Channel(id, ChannelMsg::ExtendedData { ext, data }) => (id, Some(ext), data),
-            msg => return [self.finish(), Some(msg)],
-        };
-        if let Some((held_id, held_ext, pieces, len)) = &mut self.held
-            && *held_id == id
-            && *held_ext == ext
-            && *len + data.len() <= JOINED_MAX
-        {
-            *len += data.len();
-            pieces.push(data);
-            return [None, None];
-        }
-        let before = self.finish();
-        let len = data.len();
-        self.held = Some((id, ext, vec![data], len));
-        [before, None]
-    }
-
-    /// What is held, as one message.
-    fn finish(&mut self) -> Option<Msg> {
-        let (id, ext, pieces, len) = self.held.take()?;
-        let data = if pieces.len() == 1 {
-            pieces.into_iter().next().unwrap_or_default()
-        } else {
-            let mut data = bytes::BytesMut::with_capacity(len);
-            for piece in pieces {
-                data.extend_from_slice(&piece);
-            }
-            data.freeze()
-        };
-        Some(match ext {
-            None => Msg::Channel(id, ChannelMsg::Data { data }),
-            Some(ext) => Msg::Channel(id, ChannelMsg::ExtendedData { ext, data }),
-        })
     }
 }

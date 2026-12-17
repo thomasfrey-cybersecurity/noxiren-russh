@@ -1203,6 +1203,19 @@ fn channels(table: &mut Table) {
         ("open and a disconnect", vec![session(5), vec![5]]),
         ("open and type 0", vec![session(5), vec![0]]),
         ("a PING and a fatal message", vec![m(192, &[&s("x")]), vec![4]]),
+        ("a request, an unknown message and a fatal message", vec![
+            request(0, "x", 1, b""),
+            vec![250],
+            vec![4],
+        ]),
+        ("a request and a disconnect", vec![
+            request(0, "x", 1, b""),
+            m(1, &[&[0, 0, 0, 11], &s("bye"), &s("")]),
+        ]),
+        ("a request and a message for no channel", vec![
+            request(0, "x", 1, b""),
+            on(CLOSE, 7),
+        ]),
     ];
     for (name, piece) in pieces {
         add(&format!("in one piece, {name}"), vec![send(session(0)), Step::Send(piece), send(ask())]);
@@ -1230,6 +1243,27 @@ fn channels(table: &mut Table) {
         Step::Send(vec![session_with(0, 3, 32768), exec(0, "echo a; sleep 0.2; echo b; sleep 0.2; echo c")]),
         wait(600),
         send(adjust(0, 2)),
+        send(adjust(0, 100)),
+    ]);
+    add("output that fills the window", vec![
+        Step::Send(vec![session_with(0, 2, 32768), exec(0, "echo x")]),
+        wait(300),
+        send(adjust(0, 1)),
+    ]);
+    add("a program without output behind a shut window", vec![
+        Step::Send(vec![session_with(0, 0, 32768), exec(0, "exit 3")]),
+        wait(300),
+        send(adjust(0, 1)),
+    ]);
+    add("close of a program without output behind a shut window", vec![
+        Step::Send(vec![session_with(0, 0, 32768), exec(0, "exit 3")]),
+        wait(300),
+        send(close()),
+    ]);
+    add("eow before errors behind a shut window", vec![
+        Step::Send(vec![session_with(0, 0, 32768), exec(0, "echo x; echo y >&2; exit 3")]),
+        wait(300),
+        send(request(0, "eow@openssh.com", 0, b"")),
         send(adjust(0, 100)),
     ]);
     add("both streams gather behind a shut window", vec![
