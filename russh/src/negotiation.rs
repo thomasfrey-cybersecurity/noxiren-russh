@@ -152,7 +152,22 @@ impl Preferred {
     pub(crate) fn possible_host_key_algos_for_keys(
         &self,
         available_host_keys: &[PrivateKey],
+        as_openssh: bool,
     ) -> Vec<Algorithm> {
+        if as_openssh {
+            // In the order of the keys.
+            let mut algorithms: Vec<Algorithm> = Vec::new();
+            for key in available_host_keys {
+                for algorithm in self.key.iter() {
+                    if is_key_compatible_with_algo(key, algorithm)
+                        && !algorithms.contains(algorithm)
+                    {
+                        algorithms.push(algorithm.clone());
+                    }
+                }
+            }
+            return algorithms;
+        }
         self.key
             .iter()
             .filter(|n| {
@@ -325,6 +340,7 @@ pub(crate) trait Select {
         available_host_keys: Option<&[PrivateKey]>,
         available_certificates: Option<&[Certificate]>,
         cause: &KexCause,
+        as_openssh: bool,
     ) -> Result<Names, Error> {
         // The lists as OpenSSH reads them (`PeerNames`).
         let mut input = buffer.get(17..).ok_or(Error::Inconsistent)?;
@@ -333,10 +349,15 @@ pub(crate) trait Select {
 
         let kex_list = PeerNames::read(&mut input)?;
         // Filter out extension kex names from both lists before selecting
-        let _local_kexes_no_ext = pref
+        // OpenSSH does not: for it the markers are names like the others,
+        // and a client that names one of the server's first ends the exchange.
+        let local_kexes = pref
             .kex
             .iter()
-            .filter(|k| !KEX_EXTENSION_NAMES.contains(k))
+            .filter(|k| {
+                !KEX_EXTENSION_NAMES.contains(k)
+                    || (as_openssh && announced(k, Self::is_server(), cause, as_openssh))
+            })
             .cloned()
             .collect::<Vec<_>>();
         // Unknown names are kept: they can't be selected, but they must
@@ -344,17 +365,17 @@ pub(crate) trait Select {
         // optimistic `first_kex_packet_follows` guess for an algorithm we
         // don't implement is correctly judged as wrong (kex_both_first ==
         // false). See issue #733.
-        let not_extension = |name: &[u8]| {
-            !KEX_EXTENSION_NAMES
-                .iter()
-                .any(|extension| extension.as_ref().as_bytes() == name)
+        let takes_part = |name: &[u8]| {
+            as_openssh
+                || !KEX_EXTENSION_NAMES
+                    .iter()
+                    .any(|extension| extension.as_ref().as_bytes() == name)
         };
-        let (kex_both_first, kex_algorithm) = Self::select(
-            &_local_kexes_no_ext,
-            kex_list,
-            not_extension,
-            AlgorithmKind::Kex,
-        )?;
+        let (kex_both_first, kex_algorithm) =
+            Self::select(&local_kexes, kex_list, takes_part, AlgorithmKind::Kex)?;
+        if KEX_EXTENSION_NAMES.contains(&kex_algorithm) {
+            return Err(Error::UnknownAlgo);
+        }
 
         // Strict kex detection
 
@@ -369,7 +390,13 @@ pub(crate) trait Select {
             EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER.as_ref()
         });
 
-        if strict_kex_requested && strict_kex_provided {
+        // The markers hold in the first exchange only, and are ignored in
+        // any other (OpenSSH's PROTOCOL, section 1.10).
+        let strict_kex = match cause {
+            KexCause::Initial => strict_kex_requested && strict_kex_provided,
+            KexCause::Rekey { strict, .. } => *strict,
+        };
+        if strict_kex {
             debug!("strict kex enabled")
         }
 
@@ -377,7 +404,9 @@ pub(crate) trait Select {
 
         let key_list = PeerNames::read(&mut input)?;
         let possible_host_key_algos = match available_host_keys {
-            Some(available_host_keys) => pref.possible_host_key_algos_for_keys(available_host_keys),
+            Some(available_host_keys) => {
+                pref.possible_host_key_algos_for_keys(available_host_keys, as_openssh)
+            }
             None => pref.key.iter().map(ToOwned::to_owned).collect::<Vec<_>>(),
         };
 
@@ -506,7 +535,7 @@ pub(crate) trait Select {
             // Ignore the next packet if (1) it follows and (2) it's not the correct guess.
             ignore_guessed: follows && !(kex_both_first && key_both_first),
             guessed_ignored: false,
-            strict_kex: (strict_kex_requested && strict_kex_provided) || cause.is_strict_rekey(),
+            strict_kex,
         })
     }
 }
@@ -572,11 +601,26 @@ impl Select for Client {
 
 }
 
+/// Whether a side names `name`, which may be a marker of an extension, in
+/// its KEXINIT: the markers are each for one side, and OpenSSH names them in
+/// the first exchange only.
+fn announced(name: &kex::Name, server: bool, cause: &KexCause, as_openssh: bool) -> bool {
+    use crate::kex::*;
+    let (ours, theirs) = (
+        [EXTENSION_SUPPORT_AS_SERVER, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER],
+        [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT],
+    );
+    let (ours, theirs) = if server { (ours, theirs) } else { (theirs, ours) };
+    !theirs.contains(name) && !(as_openssh && cause.is_rekey() && ours.contains(name))
+}
+
 pub(crate) fn write_kex(
     prefs: &Preferred,
     writer: &mut PacketWriter,
     server_config: Option<&Config>,
+    cause: &KexCause,
 ) -> Result<Bytes, Error> {
+    let as_openssh = server_config.is_some_and(|config| config.openssh_connection);
     writer.packet_bytes(|w| {
         msg::KEXINIT.encode(w)?;
 
@@ -590,20 +634,7 @@ pub(crate) fn write_kex(
             prefs
                 .kex
                 .iter()
-                .filter(|k| {
-                    !(if server_config.is_some() {
-                        [
-                            crate::kex::EXTENSION_SUPPORT_AS_CLIENT,
-                            crate::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-                        ]
-                    } else {
-                        [
-                            crate::kex::EXTENSION_SUPPORT_AS_SERVER,
-                            crate::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
-                        ]
-                    })
-                    .contains(*k)
-                })
+                .filter(|k| announced(k, server_config.is_some(), cause, as_openssh))
                 .map(|x| x.as_ref().to_owned())
                 .collect(),
         )
@@ -618,14 +649,8 @@ pub(crate) fn write_kex(
                     .into_iter()
                     .chain(
                         prefs
-                            .key
+                            .possible_host_key_algos_for_keys(&server_config.keys, as_openssh)
                             .iter()
-                            .filter(|algo| {
-                                server_config
-                                    .keys
-                                    .iter()
-                                    .any(|k| is_key_compatible_with_algo(k, algo))
-                            })
                             .map(|x| x.to_string()),
                     )
                     .collect(),
@@ -783,7 +808,7 @@ mod tests {
             true,
         );
         let names =
-            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial, false).unwrap();
         assert_eq!(names.kex, first);
         assert!(names.ignore_guessed, "wrong guess must be ignored");
     }
@@ -794,8 +819,34 @@ mod tests {
         let first = Preferred::DEFAULT.kex[0];
         let buf = build_kexinit(&[first.as_ref(), "curve25519-sha256"], true);
         let names =
-            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial, false).unwrap();
         assert!(!names.ignore_guessed, "correct guess must be honored");
+    }
+
+    /// The marker of strict kex holds in the first exchange only.
+    #[test]
+    fn a_rekey_stays_strict_or_not() {
+        let kexinit = |marker: &[&str]| {
+            let names = [marker, &[Preferred::DEFAULT.kex[0].as_ref()]].concat();
+            build_kexinit(&names, false)
+        };
+        let strict = |kexinit: &[u8], cause| {
+            Server::read_kex(kexinit, &Preferred::DEFAULT, None, None, &cause, false)
+                .unwrap()
+                .strict_kex
+        };
+        let rekey = |strict| KexCause::Rekey {
+            strict,
+            session_id: Default::default(),
+        };
+        let marked = kexinit(&["kex-strict-c-v00@openssh.com"]);
+        let plain = kexinit(&[]);
+        assert!(strict(&marked, KexCause::Initial));
+        assert!(!strict(&plain, KexCause::Initial));
+        for kexinit in [&marked, &plain] {
+            assert!(strict(kexinit, rekey(true)));
+            assert!(!strict(kexinit, rekey(false)));
+        }
     }
 
     #[cfg(feature = "kex-sntrup")]
@@ -803,7 +854,7 @@ mod tests {
     fn sntrup_openssh_alias_is_supported() {
         let buf = build_kexinit(&["sntrup761x25519-sha512@openssh.com"], false);
         let names =
-            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial, false).unwrap();
         assert_eq!(names.kex, kex::SNTRUP761X25519_SHA512_OPENSSH);
     }
 
@@ -817,7 +868,7 @@ mod tests {
                 &Preferred::POST_QUANTUM,
                 None,
                 None,
-                &KexCause::Initial,
+                &KexCause::Initial, false,
             )
         };
         let names = read(&["curve25519-sha256", "mlkem768nistp256-sha256"]);
@@ -852,7 +903,7 @@ mod tests {
             &cert_prefs(&[Algorithm::Ed25519]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(names.host_key_is_certificate);
@@ -871,7 +922,7 @@ mod tests {
             }]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(names.host_key_is_certificate);
@@ -889,7 +940,7 @@ mod tests {
     fn certificate_ignored_when_not_advertised() {
         let buf = build_kexinit_keys(KEX_FIRST, &[ED25519_CERT, "ssh-ed25519"], false);
         let names =
-            Client::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
+            Client::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial, false).unwrap();
         assert!(!names.host_key_is_certificate);
         assert_eq!(names.key, Algorithm::Ed25519);
     }
@@ -904,7 +955,7 @@ mod tests {
             &cert_prefs(&[Algorithm::Ed25519]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(!names.host_key_is_certificate);
@@ -921,7 +972,7 @@ mod tests {
             &cert_prefs(&[Algorithm::Ed25519]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(names.host_key_is_certificate);
@@ -940,7 +991,7 @@ mod tests {
             &cert_prefs(&[Algorithm::Ed25519]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(
@@ -955,7 +1006,7 @@ mod tests {
             &cert_prefs(&[Algorithm::Ed25519]),
             None,
             None,
-            &KexCause::Initial,
+            &KexCause::Initial, false,
         )
         .unwrap();
         assert!(!names.host_key_is_certificate);
@@ -1010,7 +1061,7 @@ mod tests {
             ..Preferred::DEFAULT
         };
         assert!(
-            Server::read_kex(&buf, &with_none_mac, None, None, &KexCause::Initial).is_err(),
+            Server::read_kex(&buf, &with_none_mac, None, None, &KexCause::Initial, false).is_err(),
             "aes-ctr + mac=none must be refused"
         );
     }
@@ -1030,8 +1081,8 @@ mod tests {
         );
         let pref = Preferred::DEFAULT;
         for names in [
-            Client::read_kex(&buf, &pref, None, None, &KexCause::Initial).unwrap(),
-            Server::read_kex(&buf, &pref, None, None, &KexCause::Initial).unwrap(),
+            Client::read_kex(&buf, &pref, None, None, &KexCause::Initial, false).unwrap(),
+            Server::read_kex(&buf, &pref, None, None, &KexCause::Initial, false).unwrap(),
         ] {
             assert_eq!(names.client_cipher, cipher::CHACHA20_POLY1305);
             assert_eq!(names.server_cipher, cipher::AES_256_GCM);

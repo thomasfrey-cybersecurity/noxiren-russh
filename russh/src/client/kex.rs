@@ -134,7 +134,7 @@ impl ClientKex {
 
     pub fn kexinit(&mut self, output: &mut PacketWriter) -> Result<(), Error> {
         self.exchange.client_kex_init =
-            negotiation::write_kex(&self.config.preferred, output, None)?;
+            negotiation::write_kex(&self.config.preferred, output, None, &self.cause)?;
 
         Ok(())
     }
@@ -168,6 +168,7 @@ impl ClientKex {
                         None,
                         None,
                         &self.cause,
+                        false,
                     )?
                 };
                 debug!("negotiated algorithms: {names:?}");

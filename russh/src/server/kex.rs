@@ -140,9 +140,34 @@ impl ServerKex {
         }
     }
 
+    /// Whether the packet at hand is the client's wrong guess, which is not
+    /// looked into (RFC 4253, section 7.1). Dropbear always guesses (its
+    /// list starts with kexguess2@matt.ucc.asn.au), so with strict kex its
+    /// real KEX_ECDH_INIT then arrives at sequence number 2; see
+    /// `guess_ignored`.
+    pub fn skip_guess(&mut self) -> bool {
+        let names = match &mut self.state {
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { names, .. } => names,
+            ServerKexState::WaitingForDhInit { names, .. } => names,
+            _ => return false,
+        };
+        if !std::mem::take(&mut names.ignore_guessed) {
+            return false;
+        }
+        debug!("ignoring guessed kex");
+        names.guessed_ignored = true;
+        true
+    }
+
     pub fn kexinit(&mut self, output: &mut PacketWriter) -> Result<(), Error> {
         self.exchange.server_kex_init =
-            negotiation::write_kex(&self.config.preferred, output, Some(self.config.as_ref()))?;
+            negotiation::write_kex(
+                &self.config.preferred,
+                output,
+                Some(self.config.as_ref()),
+                &self.cause,
+            )?;
 
         Ok(())
     }
@@ -153,6 +178,9 @@ impl ServerKex {
         output: &mut PacketWriter,
         handler: &mut H,
     ) -> Result<KexProgress<Self>, H::Error> {
+        if self.skip_guess() {
+            return Ok(KexProgress::NeedsReply { kex: self });
+        }
         match self.state {
             ServerKexState::Created => {
                 let Some(input) = input else {
@@ -178,6 +206,7 @@ impl ServerKex {
                         Some(&self.config.keys),
                         Some(&self.config.certificates),
                         &self.cause,
+                        self.config.openssh_connection,
                     )?
                 };
                 debug!("negotiated: {names:?}");
@@ -278,23 +307,10 @@ impl ServerKex {
                     kex: self,
                 })
             }
-            ServerKexState::WaitingForDhInit { mut names, mut kex } => {
+            ServerKexState::WaitingForDhInit { names, mut kex } => {
                 let Some(input) = input else {
                     return Err(Error::KexInit)?;
                 };
-
-                if names.ignore_guessed {
-                    // Ignore the next packet if (1) it follows and (2) it's not the correct guess.
-                    // Dropbear always guesses (its list starts with kexguess2@matt.ucc.asn.au), so with
-                    // strict kex its real KEX_ECDH_INIT then arrives at sequence number 2; see `guess_ignored`.
-                    debug!("ignoring guessed kex");
-                    names.ignore_guessed = false;
-                    names.guessed_ignored = true;
-                    self.state = ServerKexState::WaitingForDhInit { names, kex };
-                    return Ok(KexProgress::NeedsReply {
-                        kex: self,
-                    });
-                }
 
                 if input.buffer.first()
                     != Some(match kex.is_dh_gex() {
@@ -316,6 +332,14 @@ impl ServerKex {
                     .client_ephemeral
                     .extend_from_slice(&Bytes::decode(&mut r).map_err(Into::into)?);
                 ensure_end(&r)?;
+
+                // sshd takes the points of the NIST curves uncompressed only.
+                if self.config.openssh_connection
+                    && names.kex.as_ref().starts_with("ecdh-sha2-")
+                    && self.exchange.client_ephemeral.first() != Some(&4)
+                {
+                    return Err(Error::Inconsistent.into());
+                }
 
                 let exchange = &mut self.exchange;
                 kex.server_dh(exchange, &input.buffer)?;

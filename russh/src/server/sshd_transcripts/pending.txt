@@ -7,9 +7,6 @@ EXT_INFO, not announced
 EXT_INFO, others and in-auth
 EXT_INFO, twice
 KEXINIT, the client's markers first
-KEXINIT, the server's extension marker first
-KEXINIT, the server's strict marker first
-KEXINIT, zero at the end of a list
 KEXINIT, zero at the end of the ciphers
 KEXINIT, zero for the languages
 channel, a program behind a shut window
@@ -71,22 +68,12 @@ global, socket cancel, a byte behind it
 global, socket forward, a byte behind it
 global, socket forward, not UTF-8
 global, zero at the end of the name
-guess, another host key, KEX_ECDH_INIT
 guess, another method, KEXINIT
 guess, another method, KEX_ECDH_INIT
 guess, another method, NEWKEYS
 guess, another method, SERVICE_REQUEST
 guess, another method, type 34
 guess, another method, type 49
-guess, right, KEX_ECDH_INIT
-guess, strict, another method, DEBUG
-guess, strict, another method, IGNORE
-guess, strict, another method, KEXINIT
-guess, strict, another method, NEWKEYS
-guess, strict, another method, SERVICE_REQUEST
-guess, strict, another method, UNIMPLEMENTED
-guess, strict, another method, type 34
-guess, strict, another method, type 49
 identification, 254 bytes
 identification, 300 bytes
 identification, 8190 bytes
@@ -163,12 +150,6 @@ key, user not UTF-8, query
 key, user not UTF-8, signature x
 key, user not UTF-8, signed
 loose, the client's NEWKEYS comes late
-nistp256, a point compact
-nistp256, a point compressed
-nistp384, a point compact
-nistp384, a point compressed
-nistp521, a point compact
-nistp521, a point compressed
 open, auth-agent, a byte behind it
 open, direct-streamlocal, not UTF-8
 open, direct-tcpip, closed port
@@ -217,67 +198,11 @@ order, in a re-key after KEXINIT: CHANNEL_SUCCESS, empty
 order, in a re-key after KEXINIT: NEWKEYS
 order, in a re-key after KEXINIT: NEWKEYS, a byte behind it
 order, in a re-key after KEXINIT: REQUEST_FAILURE, a body
-order, in a re-key before NEWKEYS: CHANNEL_DATA
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
-order, in a re-key before NEWKEYS: CHANNEL_OPEN
-order, in a re-key before NEWKEYS: CHANNEL_OPEN_CONFIRMATION
-order, in a re-key before NEWKEYS: CHANNEL_OPEN_FAILURE
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
-order, in a re-key before NEWKEYS: CHANNEL_WINDOW_ADJUST
-order, in a re-key before NEWKEYS: DEBUG
-order, in a re-key before NEWKEYS: DEBUG, a byte behind it
-order, in a re-key before NEWKEYS: DEBUG, zero inside
-order, in a re-key before NEWKEYS: EXT_INFO
-order, in a re-key before NEWKEYS: EXT_INFO, 1023 entries announced
-order, in a re-key before NEWKEYS: EXT_INFO, 1024 entries announced
-order, in a re-key before NEWKEYS: EXT_INFO, a byte behind it
-order, in a re-key before NEWKEYS: EXT_INFO, empty
-order, in a re-key before NEWKEYS: EXT_INFO, short of an entry
-order, in a re-key before NEWKEYS: GLOBAL_REQUEST
-order, in a re-key before NEWKEYS: IGNORE
-order, in a re-key before NEWKEYS: IGNORE, empty
-order, in a re-key before NEWKEYS: KEXINIT
-order, in a re-key before NEWKEYS: KEXINIT, empty
-order, in a re-key before NEWKEYS: KEX_ECDH_INIT
-order, in a re-key before NEWKEYS: KEX_ECDH_INIT, empty
-order, in a re-key before NEWKEYS: NEWKEYS
-order, in a re-key before NEWKEYS: PING
-order, in a re-key before NEWKEYS: PING, a byte behind it
-order, in a re-key before NEWKEYS: PONG
-order, in a re-key before NEWKEYS: REQUEST_FAILURE
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
-order, in a re-key before NEWKEYS: REQUEST_SUCCESS
-order, in a re-key before NEWKEYS: REQUEST_SUCCESS, a body
-order, in a re-key before NEWKEYS: SERVICE_ACCEPT
-order, in a re-key before NEWKEYS: SERVICE_REQUEST
-order, in a re-key before NEWKEYS: SERVICE_REQUEST, a byte behind it
-order, in a re-key before NEWKEYS: SERVICE_REQUEST, another
-order, in a re-key before NEWKEYS: SERVICE_REQUEST, empty
-order, in a re-key before NEWKEYS: UNIMPLEMENTED
-order, in a re-key before NEWKEYS: UNIMPLEMENTED, a byte behind it
-order, in a re-key before NEWKEYS: USERAUTH_REQUEST, empty
-order, in a re-key before NEWKEYS: type 0
-order, in a re-key before NEWKEYS: type 101
-order, in a re-key before NEWKEYS: type 19
-order, in a re-key before NEWKEYS: type 191
-order, in a re-key before NEWKEYS: type 194
-order, in a re-key before NEWKEYS: type 22
-order, in a re-key before NEWKEYS: type 31
-order, in a re-key before NEWKEYS: type 34
-order, in a re-key before NEWKEYS: type 49
-order, in a re-key before NEWKEYS: type 51
-order, in a re-key before NEWKEYS: type 52
-order, in a re-key before NEWKEYS: type 53
-order, in a re-key before NEWKEYS: type 60
-order, in a re-key before NEWKEYS: type 61
-order, in a re-key before NEWKEYS: type 63
-order, in a re-key before NEWKEYS: type 64
-order, in a re-key before NEWKEYS: type 65
-order, in a re-key before NEWKEYS: type 66
-order, in a re-key before NEWKEYS: type 79
-order, in a re-key before NEWKEYS: type 8
 order, loose, after KEXINIT: DEBUG
 order, loose, after KEXINIT: DEBUG, a byte behind it
 order, loose, after KEXINIT: DEBUG, zero inside
@@ -638,7 +563,4 @@ service, long
 service, not UTF-8
 service, zero at the end
 service, zero inside
-strict marker in a re-key only
 strict, the client's NEWKEYS comes late
-the lists of a re-key
-the lists of the server

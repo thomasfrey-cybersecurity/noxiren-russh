@@ -817,6 +817,8 @@ async fn kexinit_lists_are_read_as_openssh_reads_them() {
     }
     let mut languages = lists(b"none");
     languages[8] = b"\xff";
+    // One NUL may end a list.
+    languages[9] = b"a\0";
     assert!(answer_to_kexinit(&kexinit_of(languages, 0, b"")).await.is_some());
 
     // Any number of names, up to the packet.
@@ -838,7 +840,7 @@ async fn kexinit_lists_are_read_as_openssh_reads_them() {
     // What `sshd` refuses ends the connection without a packet.
     assert!(answer_to_kexinit(&kexinit_of(lists(b"a\0b,none"), 0, b"")).await.is_none());
     let mut languages = lists(b"none");
-    languages[9] = b"a\0";
+    languages[9] = b"a\0\0";
     assert!(answer_to_kexinit(&kexinit_of(languages, 0, b"")).await.is_none());
     assert!(answer_to_kexinit(&kexinit_of(lists(b"none"), 0, b"\0")).await.is_none());
     assert!(answer_to_kexinit(&kexinit_of(lists(b"x"), 0, b"")).await.is_none());

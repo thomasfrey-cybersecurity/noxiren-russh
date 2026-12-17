@@ -23,14 +23,20 @@ impl Session {
             SessionKexState::InProgress(kex) => (Some(kex.expects()), first && kex.strict_kex()),
             _ => (None, false),
         };
-        if expected == Some(message) {
-            return Ok(true);
-        }
-        // A strict first exchange has no messages of the packet layer either.
+        // The message the exchange waits for is none of the packet layer, and
+        // a strict first exchange has no messages of the packet layer either.
         if !strict && self.packet_layer(message, body)? {
             return Ok(false);
         }
         if message >= msg::USERAUTH_REQUEST {
+            return Ok(true);
+        }
+        if let SessionKexState::InProgress(kex) = &mut self.kex
+            && kex.skip_guess()
+        {
+            return Ok(false);
+        }
+        if expected == Some(message) {
             return Ok(true);
         }
         if strict {

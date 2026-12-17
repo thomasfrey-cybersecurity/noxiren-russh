@@ -2423,6 +2423,7 @@ pub(crate) mod tests {
             None,
             None,
             &KexCause::Initial,
+            false,
         )
         .unwrap();
         crate::session::NewKeys {

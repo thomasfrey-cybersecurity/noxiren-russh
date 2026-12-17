@@ -344,6 +344,17 @@ mod tests {
     }
 }
 
+/// The bytes of a string that OpenSSH reads as a C string
+/// (`sshbuf_get_cstring`): one NUL may end them, which does not belong to
+/// them, and one elsewhere is an error.
+pub(crate) fn c_string(string: &[u8]) -> Result<&[u8], crate::Error> {
+    let string = string.strip_suffix(&[0]).unwrap_or(string);
+    if string.contains(&0) {
+        return Err(crate::Error::Inconsistent);
+    }
+    Ok(string)
+}
+
 /// The most names of a peer's list an error shows, each cut to
 /// [`SHOWN_NAME_BYTES`].
 const SHOWN_NAMES: usize = 16;
@@ -351,8 +362,8 @@ const SHOWN_NAME_BYTES: usize = 64;
 
 /// A name-list of the peer's `KEXINIT` as OpenSSH reads it (`kex_buf2prop`
 /// and `match_list`): its names up to the first empty one, compared as
-/// bytes, so a name that is not ASCII matches none of ours; a NUL in the
-/// list is an error, as `sshbuf_get_cstring` refuses it. It borrows the
+/// bytes, so a name that is not ASCII matches none of ours; read as a C string
+/// ([`c_string`]). It borrows the
 /// packet and allocates nothing for a name, however many the peer lists.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PeerNames<'a>(&'a [u8]);
@@ -369,11 +380,8 @@ impl<'a> PeerNames<'a> {
             return Err(crate::Error::Inconsistent);
         }
         let (list, rest) = rest.split_at(len);
-        if list.contains(&0) {
-            return Err(crate::Error::Inconsistent);
-        }
         *input = rest;
-        Ok(Self(list))
+        Ok(Self(c_string(list)?))
     }
 
     /// Its names, up to the first empty one.
