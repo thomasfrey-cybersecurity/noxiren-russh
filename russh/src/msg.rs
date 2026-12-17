@@ -89,6 +89,9 @@ pub const CHANNEL_EXTENDED_DATA: u8 = 95;
 pub const CHANNEL_EOF: u8 = 96;
 pub const CHANNEL_CLOSE: u8 = 97;
 pub const CHANNEL_REQUEST: u8 = 98;
+// https://cvsweb.openbsd.org/src/usr.bin/ssh/PROTOCOL, section 1.9
+pub const PING: u8 = 192;
+pub const PONG: u8 = 193;
 pub const CHANNEL_SUCCESS: u8 = 99;
 pub const CHANNEL_FAILURE: u8 = 100;
 
