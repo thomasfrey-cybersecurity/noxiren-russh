@@ -907,7 +907,7 @@ impl Session {
                             // written before it closes ("Corrupted padlen").
                             self.common.disconnect(
                                 crate::Disconnect::ProtocolError,
-                                &format!("Corrupted padlen {padding} on input."),
+                                format!("Corrupted padlen {padding} on input."),
                                 "",
                             )?;
                             self.flush()?;

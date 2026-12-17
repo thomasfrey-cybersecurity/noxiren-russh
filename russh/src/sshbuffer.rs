@@ -660,7 +660,13 @@ impl PacketWriter {
     }
 
     /// Lets the key in use seal `left` more packets.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "cipher-aes-ctr",
+        feature = "cipher-aes-gcm",
+        feature = "flate2",
+        feature = "mac-umac"
+    ))]
     pub(crate) fn wear_out_key(&mut self, left: u32) {
         self.sealed = u32::MAX - left;
     }

@@ -611,7 +611,7 @@ fn announced(name: &kex::Name, server: bool, cause: &KexCause, as_openssh: bool)
         [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT],
     );
     let (ours, theirs) = if server { (ours, theirs) } else { (theirs, ours) };
-    !theirs.contains(name) && !(as_openssh && cause.is_rekey() && ours.contains(name))
+    !(theirs.contains(name) || as_openssh && cause.is_rekey() && ours.contains(name))
 }
 
 pub(crate) fn write_kex(

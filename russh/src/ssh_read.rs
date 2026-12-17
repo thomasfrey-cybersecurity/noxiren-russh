@@ -76,7 +76,7 @@ const INVALID_ID: &str = "Invalid SSH identification string.";
 /// as OpenSSH reads it: `sscanf` with `SSH-%d.%d-%[^\n]`, for which a number
 /// may have spaces and a sign before it and wraps around.
 pub(crate) fn parse_id(line: &[u8]) -> Option<(i32, i32, &[u8])> {
-    fn number<'a>(text: &'a [u8]) -> Option<(i32, &'a [u8])> {
+    fn number(text: &[u8]) -> Option<(i32, &[u8])> {
         let space = |byte: &u8| matches!(byte, b' ' | b'\t'..=b'\r');
         let text = text.get(text.iter().take_while(|byte| space(byte)).count()..)?;
         let (negative, text) = match text.split_first()? {
