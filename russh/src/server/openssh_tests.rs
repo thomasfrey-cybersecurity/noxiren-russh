@@ -364,7 +364,7 @@ impl Raw {
 }
 
 /// The string at the start of `body`.
-fn name_of(body: &[u8]) -> &[u8] {
+pub(super) fn name_of(body: &[u8]) -> &[u8] {
     let len = BigEndian::read_u32(&body[..4]) as usize;
     &body[4..4 + len]
 }
@@ -718,7 +718,7 @@ async fn joined_data_in_a_short_window_keeps_its_order() {
 }
 
 /// A KEXINIT whose lists are `lists`, followed by `tail`.
-fn kexinit_of(lists: [&[u8]; 10], follows: u8, tail: &[u8]) -> Vec<u8> {
+pub(super) fn kexinit_of(lists: [&[u8]; 10], follows: u8, tail: &[u8]) -> Vec<u8> {
     let mut payload = vec![msg::KEXINIT];
     payload.extend_from_slice(&[0; 16]);
     for list in lists {

@@ -62,6 +62,21 @@ pub use self::session::*;
 mod encrypted;
 #[cfg(test)]
 mod openssh_tests;
+#[cfg(all(
+    test,
+    unix,
+    feature = "cipher-aes-ctr",
+    feature = "cipher-aes-gcm",
+    feature = "flate2",
+    feature = "hash-sha1",
+    feature = "kex-ecdh",
+    feature = "kex-mlkem",
+    feature = "kex-sntrup",
+    feature = "key-ecdsa",
+    feature = "key-rsa",
+    feature = "mac-umac",
+))]
+mod sshd_transcripts;
 
 /// Configuration of a server.
 pub struct Config {
