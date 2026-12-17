@@ -75,6 +75,8 @@ use crate::{
 
 mod encrypted;
 mod kex;
+#[cfg(test)]
+pub(crate) mod key_switch_tests;
 mod session;
 
 #[cfg(test)]
@@ -1275,6 +1277,7 @@ where
             disconnected: false,
             buffer: Vec::new(),
             strict_kex: false,
+            output_held: false,
             alive_timeouts: 0,
             received_data: false,
             received_seqn: 0,
@@ -1916,6 +1919,7 @@ impl Session {
         );
 
         kex.kexinit(&mut self.common.packet_writer)?;
+        self.common.output_held = true;
         self.kex = SessionKexState::InProgress(kex);
         Ok(())
     }
@@ -1942,10 +1946,13 @@ impl Session {
     /// Flush the temporary cleartext buffer into the encryption
     /// buffer. This does *not* flush to the socket.
     fn flush(&mut self) -> Result<(), crate::Error> {
+        if self.common.output_held && self.common.disconnected {
+            // The DISCONNECT is written; what a key exchange holds back
+            // stays with it.
+            return Ok(());
+        }
         if let Some(ref mut enc) = self.common.encrypted {
-            // Tearing down: get the queued packets (incl. DISCONNECT) out in
-            // order, kex or not.
-            let is_rekeying = self.kex.active() && !self.common.disconnected;
+            let is_rekeying = self.kex.active();
             let rekey_requested = enc.rekey_wanted; // enc.flush resets rekey_wanted
             if enc.flush(
                 &self.common.config.as_ref().limits,
@@ -2056,13 +2063,14 @@ async fn reply<H: Handler>(
             let progress = kex.step(Some(pkt), &mut session.common.packet_writer)?;
 
             match progress {
-                KexProgress::NeedsReply { kex, reset_seqn } => {
+                KexProgress::NeedsReply { kex } => {
                     debug!("kex impl continues: {kex:?}");
-                    session.kex = SessionKexState::InProgress(kex);
-                    if reset_seqn {
-                        debug!("kex impl requests seqno reset");
-                        session.common.reset_seqn();
+                    if let Some(newkeys) = kex.new_keys() {
+                        // What is above the transport layer still waits: the
+                        // server's key is checked once its NEWKEYS is here.
+                        session.common.keys_sent(&newkeys.names, Role::Client);
                     }
+                    session.kex = SessionKexState::InProgress(kex);
                 }
                 KexProgress::Done {
                     server_host_key,
@@ -2071,6 +2079,9 @@ async fn reply<H: Handler>(
                     newkeys,
                 } => {
                     debug!("kex impl has completed");
+                    if newkeys.kex.skip_exchange() {
+                        session.common.keys_sent(&newkeys.names, Role::Client);
+                    }
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
@@ -2182,7 +2193,7 @@ mod tests {
         }
     }
 
-    fn keyboard_interactive_session() -> (
+    pub(super) fn keyboard_interactive_session() -> (
         Session,
         tokio::sync::mpsc::Sender<Msg>,
         tokio::sync::mpsc::UnboundedReceiver<Reply>,
@@ -2229,6 +2240,7 @@ mod tests {
                 disconnected: false,
                 buffer: Vec::new(),
                 strict_kex: false,
+                output_held: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,
@@ -2855,6 +2867,7 @@ mod tests {
                 disconnected: false,
                 buffer: Vec::new(),
                 strict_kex: false,
+                output_held: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,

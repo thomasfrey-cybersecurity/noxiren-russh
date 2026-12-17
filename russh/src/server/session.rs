@@ -690,7 +690,7 @@ impl Handle {
 
 impl Session {
     /// The packet read into `buffer`, which gives up its memory for it.
-    fn maybe_decompress(&mut self, buffer: &mut SSHBuffer) -> Result<IncomingSshPacket, Error> {
+    pub(crate) fn maybe_decompress(&mut self, buffer: &mut SSHBuffer) -> Result<IncomingSshPacket, Error> {
         let seqn = buffer.seqn;
         let mut packet = std::mem::take(&mut buffer.buffer);
         packet.drain(..5.min(packet.len()));
@@ -900,7 +900,7 @@ impl Session {
             {
                 self.leaving = Some(Leaving::new(message, &self.receiver));
             }
-            if !self.kex.active() {
+            if !self.output_held() {
                 // Channel data the held-output limit left pending goes out
                 // now that what was held is written.
                 if self.common.has_any_pending_data()
@@ -931,7 +931,7 @@ impl Session {
 
             // More of the pending data can go out: the turn ends at once,
             // unless the peer sent something, which is looked at in between.
-            let more_to_send = !self.kex.active() && self.common.has_sendable_data();
+            let more_to_send = !self.output_held() && self.common.has_sendable_data();
             let leave_timer = future_or_pending(
                 self.leaving.as_ref().map(|leaving| leaving.deadline),
                 tokio::time::sleep_until,
@@ -1050,7 +1050,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.receiver.recv(), if !self.kex.active() && !self.common.has_any_pending_data() => {
+                msg = self.receiver.recv(), if !self.output_held() && !self.common.has_any_pending_data() => {
                     // Channel open replies must be dispatched before any
                     // channel traffic queued after them: `msg` may be data for
                     // a channel whose confirmation is still sitting in the
@@ -1204,7 +1204,7 @@ impl Session {
         self.leaving.as_ref().is_some_and(|leaving| {
             leaving.deadline <= tokio::time::Instant::now()
                 || (leaving.behind == 0
-                    && !self.kex.active()
+                    && !self.output_held()
                     && !self.common.has_any_pending_data())
         })
     }
@@ -1280,9 +1280,12 @@ impl Session {
 
     /// Flush the session, i.e. encrypt the pending buffer.
     pub fn flush(&mut self) -> Result<(), Error> {
-        // Tearing down: get the queued packets (incl. DISCONNECT) out in
-        // order, kex or not.
-        let is_rekeying = self.kex.active() && !self.common.disconnected;
+        let is_rekeying = self.output_held();
+        if is_rekeying && self.common.disconnected {
+            // The DISCONNECT is written; what a key exchange holds back
+            // stays with it.
+            return Ok(());
+        }
         let mut wants_rekey = self.flush_packets(is_rekeying)?;
         if self.common.config.openssh_connection && !is_rekeying && !self.common.disconnected {
             // USERAUTH_SUCCESS is out. sshd compresses from here on and
@@ -1353,6 +1356,12 @@ impl Session {
                 .is_some_and(|enc| Self::automatic_rekey_eligible(&enc.state))
     }
 
+    /// Whether what is above the transport layer waits for a key exchange:
+    /// from our KEXINIT to our NEWKEYS, and all of the first one.
+    pub(crate) fn output_held(&self) -> bool {
+        self.common.output_held
+    }
+
     fn rekey_time_remaining(&self) -> Option<Duration> {
         if !self.automatic_rekey_allowed() {
             return None;
@@ -1372,7 +1381,7 @@ impl Session {
     }
 
     pub fn flush_pending(&mut self, channel: ChannelId) -> Result<usize, Error> {
-        let is_rekeying = self.kex.active();
+        let is_rekeying = self.output_held();
         let common = &mut self.common;
         if let Some(enc) = common.encrypted.as_mut() {
             enc.flush_pending_with_writer(&mut common.packet_writer, channel, is_rekeying)
@@ -1619,7 +1628,7 @@ impl Session {
     /// The number of bytes added to the "sending pipeline" (to be
     /// processed by the event loop) is returned.
     pub fn data(&mut self, channel: ChannelId, data: impl Into<bytes::Bytes>) -> Result<(), Error> {
-        let is_rekeying = self.kex.active();
+        let is_rekeying = self.output_held();
         let common = &mut self.common;
         if let Some(enc) = common.encrypted.as_mut() {
             enc.data_with_writer(&mut common.packet_writer, channel, data, is_rekeying)
@@ -1640,7 +1649,7 @@ impl Session {
         extended: u32,
         data: impl Into<bytes::Bytes>,
     ) -> Result<(), Error> {
-        let is_rekeying = self.kex.active();
+        let is_rekeying = self.output_held();
         let common = &mut self.common;
         if let Some(enc) = common.encrypted.as_mut() {
             enc.extended_data_with_writer(
@@ -1984,41 +1993,40 @@ impl Session {
         &self.common.remote_sshid
     }
 
-    pub(crate) fn maybe_send_ext_info(&mut self) -> Result<(), Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
-            let mut key_extension_client = false;
-            if let Some(e) = enc.exchange.replace(Exchange::default()) {
-                // As OpenSSH reads it, up to the first empty name.
-                let mut input = e.client_kex_init.get(17..).unwrap_or_default();
-                if let Ok(kex_list) = crate::parsing::PeerNames::read(&mut input) {
-                    key_extension_client = kex_list.contains(EXTENSION_SUPPORT_AS_CLIENT.as_ref());
-                }
-            }
-
-            if !key_extension_client {
-                debug!("RFC 8308 Extension Negotiation not supported by client");
-                return Ok(());
-            }
-
-            push_packet!(enc.write, {
-                msg::EXT_INFO.encode(&mut enc.write)?;
-                1u32.encode(&mut enc.write)?;
-                "server-sig-algs".encode(&mut enc.write)?;
-
-                NameList(
-                    self.common
-                        .config
-                        .preferred
-                        .key
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                )
-                .encode(&mut enc.write)?;
-            });
+    /// Our NEWKEYS is written and the new key in use: what follows it, as in
+    /// OpenSSH without waiting for the client's.
+    pub(crate) fn keys_sent(&mut self, newkeys: &NewKeys) -> Result<(), Error> {
+        self.common.keys_sent(&newkeys.names, Role::Server);
+        if self.common.encrypted.is_none() {
+            return self.maybe_send_ext_info(&newkeys.exchange);
+        }
+        self.common.output_held = false;
+        if let Some(enc) = self.common.encrypted.as_mut() {
+            enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
         }
         Ok(())
+    }
+
+    fn maybe_send_ext_info(&mut self, exchange: &Exchange) -> Result<(), Error> {
+        // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
+        // As OpenSSH reads it, up to the first empty name.
+        let mut input = exchange.client_kex_init.get(17..).unwrap_or_default();
+        if !crate::parsing::PeerNames::read(&mut input)
+            .is_ok_and(|kex_list| kex_list.contains(EXTENSION_SUPPORT_AS_CLIENT.as_ref()))
+        {
+            debug!("RFC 8308 Extension Negotiation not supported by client");
+            return Ok(());
+        }
+
+        let algorithms = self.common.config.preferred.key.iter();
+        let algorithms = NameList(algorithms.map(|x| x.to_string()).collect());
+        self.common.packet_writer.write_packet(|w| {
+            msg::EXT_INFO.encode(w)?;
+            1u32.encode(w)?;
+            "server-sig-algs".encode(w)?;
+            algorithms.encode(w)?;
+            Ok(())
+        })
     }
 
     /// How much non-kex traffic the peer may send before it sees our KEXINIT:
@@ -2092,6 +2100,7 @@ impl Session {
         );
 
         kex.kexinit(&mut self.common.packet_writer)?;
+        self.common.output_held = true;
         self.kex = SessionKexState::InProgress(kex);
         Ok(())
     }
@@ -2104,7 +2113,7 @@ fn rekey_pending_bound(window_size: u32, granted: u64) -> u64 {
 }
 
 #[cfg(all(test, feature = "flate2"))]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::io::Write;
     use std::num::Wrapping;
@@ -2144,7 +2153,7 @@ mod tests {
         packet
     }
 
-    fn authenticated_session() -> Session {
+    pub(crate) fn authenticated_session() -> Session {
         let config = Arc::new(crate::server::Config::default());
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
@@ -2192,6 +2201,7 @@ mod tests {
                 disconnected: false,
                 buffer: Vec::new(),
                 strict_kex: false,
+                output_held: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,
@@ -2410,10 +2420,7 @@ mod tests {
             names,
             kex: KEXES.get(&NONE).unwrap().make(),
             key: 0,
-            cipher: cipher::CipherPair {
-                local_to_remote: Box::new(cipher::clear::Key),
-                remote_to_local: Box::new(cipher::clear::Key),
-            },
+            opening_key: Box::new(cipher::clear::Key),
             session_id: CryptoVec::new(),
         }
     }
@@ -2422,16 +2429,17 @@ mod tests {
     fn compressed(session: &mut Session) -> (bool, bool) {
         (
             matches!(session.common.packet_writer.compress(), Compress::Zlib(_)),
-            matches!(
-                session.common.encrypted.as_ref().unwrap().decompress,
-                Decompress::Zlib(_)
-            ),
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .is_some_and(|enc| matches!(enc.decompress, Decompress::Zlib(_))),
         )
     }
 
     /// Each direction is compressed as the last key exchange negotiated it
     /// for that direction, the delayed method only for an authenticated
-    /// client.
+    /// client, and from the NEWKEYS of that direction on.
     #[test]
     fn a_rekey_changes_the_compression_of_each_direction() {
         let (none, delayed, zlib) = (&b"none"[..], &b"zlib@openssh.com"[..], &b"zlib"[..]);
@@ -2442,6 +2450,14 @@ mod tests {
             ))
         };
         let mut session = authenticated_session();
+        let rekeyed = |session: &mut Session, to_server, to_client, expected: (bool, bool)| {
+            let newkeys = exchanged(to_server, to_client);
+            let (_, before) = compressed(session);
+            session.keys_sent(&newkeys).unwrap();
+            assert_eq!(compressed(session), (expected.0, before));
+            session.common.newkeys(newkeys, crate::session::Role::Server);
+            assert_eq!(compressed(session), expected);
+        };
         for (to_server, to_client, expected) in [
             (none, none, (false, false)),
             (delayed, delayed, (true, true)),
@@ -2450,9 +2466,7 @@ mod tests {
             (zlib, none, (false, true)),
             (none, none, (false, false)),
         ] {
-            let newkeys = exchanged(to_server, to_client);
-            session.common.newkeys(newkeys, crate::session::Role::Server);
-            assert_eq!(compressed(&mut session), expected);
+            rekeyed(&mut session, to_server, to_client, expected);
         }
         for (to_server, to_client, expected) in [
             (delayed, delayed, (false, false)),
@@ -2460,13 +2474,14 @@ mod tests {
             (delayed, zlib, (true, false)),
         ] {
             let newkeys = exchanged(to_server, to_client);
+            session.common.encrypted = None;
+            session.keys_sent(&newkeys).unwrap();
+            assert_eq!(compressed(&mut session), (expected.0, false));
             session
                 .common
                 .encrypted(unauthenticated(), newkeys, crate::session::Role::Server);
             assert_eq!(compressed(&mut session), expected);
-            let newkeys = exchanged(to_server, to_client);
-            session.common.newkeys(newkeys, crate::session::Role::Server);
-            assert_eq!(compressed(&mut session), expected);
+            rekeyed(&mut session, to_server, to_client, expected);
         }
     }
 
@@ -2611,6 +2626,82 @@ mod tests {
         assert_eq!(types, [msg::KEXINIT, msg::DISCONNECT]);
         drop(peer);
         event_loop.await.unwrap().unwrap();
+    }
+
+    /// Without [`Config::rekey_timeout`] nothing else keeps a client that
+    /// stops in the middle of a key exchange: the idle time ends it and so
+    /// does a disconnect, wherever it stops.
+    #[tokio::test]
+    async fn a_stalled_key_exchange_without_a_timeout_ends_all_the_same() {
+        let kexinit = super::super::openssh_tests::kexinit_of(
+            [
+                b"curve25519-sha256",
+                b"ssh-ed25519",
+                b"chacha20-poly1305@openssh.com",
+                b"chacha20-poly1305@openssh.com",
+                b"hmac-sha2-256",
+                b"hmac-sha2-256",
+                b"none",
+                b"none",
+                b"",
+                b"",
+            ],
+            0,
+            b"",
+        );
+        let mut init = vec![msg::KEX_ECDH_INIT];
+        let mut point = [0; 32];
+        point[0] = 9;
+        point[..].encode(&mut init).unwrap();
+        // It answers nothing, or it stops before its half of the exchange,
+        // or before its NEWKEYS.
+        let stalls = [vec![], vec![kexinit.clone()], vec![kexinit, init]];
+        let ends = stalls.into_iter().flat_map(|sent| {
+            [true, false].map(|idle| {
+                let sent = sent.clone();
+                async move {
+                    let mut session = authenticated_session();
+                    allow_rekey(&mut session, crate::Limits::default());
+                    let config = Arc::get_mut(&mut session.common.config).unwrap();
+                    config.keys = vec![
+                        ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)
+                            .unwrap(),
+                    ];
+                    config.rekey_timeout = None;
+                    config.inactivity_timeout = idle.then_some(Duration::from_millis(300));
+                    session.begin_rekey().unwrap();
+                    let handle = session.handle();
+                    let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+                    let event_loop = Box::pin(session.run(SshRead::new(stream), TestHandler));
+                    let client = async {
+                        let mut writer = PacketWriter::clear();
+                        for packet in &sent {
+                            writer.packet_raw(packet).unwrap();
+                        }
+                        writer.flush_into(&mut peer).await.unwrap();
+                        if !idle {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            handle
+                                .disconnect(Disconnect::ByApplication, "".into(), "".into())
+                                .await
+                                .unwrap();
+                        }
+                        // Everything the server writes, up to its end.
+                        tokio::io::copy(&mut peer, &mut tokio::io::sink()).await.unwrap();
+                    };
+                    let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                        tokio::join!(event_loop, client)
+                    })
+                    .await
+                    .expect("still connected");
+                    match idle {
+                        true => assert!(matches!(ended, Err(crate::Error::InactivityTimeout))),
+                        false => assert!(ended.is_ok(), "{ended:?}"),
+                    }
+                }
+            })
+        });
+        futures::future::join_all(ends).await;
     }
 
     // manual receive window (Config::manual_window): the rekey bound

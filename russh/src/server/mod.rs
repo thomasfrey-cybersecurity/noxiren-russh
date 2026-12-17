@@ -50,7 +50,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::cipher::{OpeningKey, clear};
 use crate::kex::dh::groups::{BUILTIN_SAFE_DH_GROUPS, DH_GROUP14, DhGroup};
-use crate::kex::{KexProgress, SessionKexState};
+use crate::kex::{KexAlgorithmImplementor, KexProgress, SessionKexState};
 use crate::session::*;
 use crate::ssh_read::*;
 use crate::sshbuffer::*;
@@ -58,6 +58,8 @@ use crate::*;
 
 mod kex;
 mod session;
+#[cfg(all(test, feature = "flate2"))]
+pub(crate) use self::session::tests::authenticated_session;
 pub use self::session::*;
 mod encrypted;
 #[cfg(test)]
@@ -1543,6 +1545,7 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
         disconnected: false,
         buffer: Vec::new(),
         strict_kex: false,
+        output_held: false,
         alive_timeouts: 0,
         received_data: false,
         received_seqn: 0,
@@ -1551,7 +1554,7 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
     Ok(session)
 }
 
-async fn reply<H: Handler + Send>(
+pub(crate) async fn reply<H: Handler + Send>(
     session: &mut Session,
     handler: &mut H,
     pkt: &mut IncomingSshPacket,
@@ -1642,31 +1645,26 @@ async fn reply<H: Handler + Send>(
                 .await?;
 
             match progress {
-                KexProgress::NeedsReply { kex, reset_seqn } => {
+                KexProgress::NeedsReply { kex } => {
                     debug!("kex impl continues: {kex:?}");
-                    session.kex = SessionKexState::InProgress(kex);
-                    if reset_seqn {
-                        debug!("kex impl requests seqno reset");
-                        session.common.reset_seqn();
+                    if let Some(newkeys) = kex.new_keys() {
+                        session.keys_sent(newkeys)?;
                     }
+                    session.kex = SessionKexState::InProgress(kex);
                 }
                 KexProgress::Done { newkeys, .. } => {
                     debug!("kex impl has completed");
+                    if newkeys.kex.skip_exchange() {
+                        session.keys_sent(&newkeys)?;
+                    }
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
                     if session.common.encrypted.is_some() {
                         // This is a rekey
-                        {
-                            let common = &mut session.common;
-                            common.newkeys(newkeys, Role::Server);
-                            if let Some(enc) = common.encrypted.as_mut() {
-                                enc.last_rekey = Instant::now();
-                                enc.flush_all_pending_with_writer(
-                                    &mut common.packet_writer,
-                                    false,
-                                )?;
-                            }
+                        session.common.newkeys(newkeys, Role::Server);
+                        if let Some(enc) = session.common.encrypted.as_mut() {
+                            enc.last_rekey = Instant::now();
                         }
 
                         let mut pending = std::mem::take(&mut session.pending_reads);
@@ -1691,8 +1689,6 @@ async fn reply<H: Handler + Send>(
                         if let Some(enc) = session.common.encrypted.as_mut() {
                             enc.output_limit = crate::session::MAX_HELD_OUTPUT;
                         }
-
-                        session.maybe_send_ext_info()?;
                     }
 
                     session.kex = SessionKexState::Idle;

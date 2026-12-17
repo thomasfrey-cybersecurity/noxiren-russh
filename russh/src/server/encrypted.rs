@@ -2804,6 +2804,7 @@ mod tests {
                 disconnected: false,
                 buffer: Vec::new(),
                 strict_kex: false,
+                output_held: false,
                 alive_timeouts: 0,
                 received_data: false,
                 received_seqn: 0,
@@ -3858,7 +3859,7 @@ impl Session {
                     new_size = channel.recipient_window_size.saturating_add(amount);
                     channel.recipient_window_size = new_size;
                 }
-                let is_rekeying = self.kex.active();
+                let is_rekeying = self.output_held();
                 let common = &mut self.common;
                 if let Some(enc) = common.encrypted.as_mut() {
                     new_size -= enc.flush_pending_with_writer(

@@ -113,6 +113,16 @@ impl Compression {
 }
 
 impl Compression {
+    /// What is in force where a direction starts anew with new keys: a
+    /// deferred one only once the client is `authenticated`.
+    pub(crate) fn started(&self, authenticated: bool) -> Self {
+        if self.is_deferred() && !authenticated {
+            Compression::None
+        } else {
+            self.clone()
+        }
+    }
+
     /// Returns true if compression should be deferred until after authentication.
     /// "zlib@openssh.com" defers; RFC 4253 "zlib" does not.
     pub fn is_deferred(&self) -> bool {

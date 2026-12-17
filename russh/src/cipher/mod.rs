@@ -225,9 +225,9 @@ pub(crate) struct CipherPair {
     pub remote_to_local: Box<dyn OpeningKey + Send>,
 }
 
-impl Debug for CipherPair {
-    fn fmt(&self, _: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
-        Ok(())
+impl Debug for dyn OpeningKey + Send {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
+        f.write_str("OpeningKey")
     }
 }
 

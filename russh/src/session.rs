@@ -31,7 +31,7 @@ use crate::kex::dh::groups::DhGroup;
 use crate::kex::{KexAlgorithm, KexAlgorithmImplementor};
 use crate::sshbuffer::PacketWriter;
 use crate::{
-    ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, auth, cipher, mac, msg, negotiation,
+    ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, auth, mac, msg, negotiation,
 };
 
 #[derive(Debug)]
@@ -103,6 +103,9 @@ pub(crate) struct CommonSession<Config> {
     // Non-sensitive incoming-packet scratch buffer.
     pub buffer: Vec<u8>,
     pub strict_kex: bool,
+    /// What is above the transport layer waits: our KEXINIT is written, and
+    /// the key exchange has not come to where it may go on.
+    pub(crate) output_held: bool,
     pub alive_timeouts: usize,
     pub received_data: bool,
     /// The sequence number of the packet being processed, which
@@ -234,20 +237,24 @@ impl<C> CommonSession<C> {
             enc.key = newkeys.key;
             enc.client_mac = newkeys.names.client_mac;
             enc.server_mac = newkeys.names.server_mac;
-            self.remote_to_local = newkeys.cipher.remote_to_local;
-            self.packet_writer
-                .set_cipher(newkeys.cipher.local_to_remote);
+            self.remote_to_local = newkeys.opening_key;
             self.strict_kex = self.strict_kex || newkeys.names.strict_kex();
+            self.output_held = false;
             enc.host_key_algorithm = newkeys.names.key;
 
-            // Both directions start anew, compressed as just negotiated.
-            enc.client_compression = newkeys.names.client_compression;
-            enc.server_compression = newkeys.names.server_compression;
-            let authenticated = matches!(
-                enc.state,
-                EncryptedState::InitCompression | EncryptedState::Authenticated
-            );
-            enc.start_compression(self.packet_writer.compress(), role, authenticated);
+            // Our direction started anew with our NEWKEYS (`keys_sent`).
+            let (input, negotiated) = match role {
+                Role::Client => {
+                    (&mut enc.server_compression, newkeys.names.server_compression)
+                }
+                Role::Server => {
+                    (&mut enc.client_compression, newkeys.names.client_compression)
+                }
+            };
+            *input = negotiated;
+            input
+                .started(enc.state.authenticated())
+                .init_decompress(&mut enc.decompress);
         }
     }
 
@@ -279,20 +286,43 @@ impl<C> CommonSession<C> {
             extension_info_awaiters: HashMap::new(),
             output_limit: usize::MAX,
         });
-        self.remote_to_local = newkeys.cipher.remote_to_local;
-        self.packet_writer
-            .set_cipher(newkeys.cipher.local_to_remote);
+        self.remote_to_local = newkeys.opening_key;
         self.strict_kex = strict_kex;
+        self.output_held = false;
 
         // For non-deferred compression (RFC 4253 "zlib"), activate immediately
         // after initial key exchange. Deferred compression ("zlib@openssh.com")
         // will be activated later, after authentication succeeds.
+        // Our direction did so with our NEWKEYS (`keys_sent`).
         if let Some(ref mut enc) = self.encrypted {
-            enc.start_compression(self.packet_writer.compress(), role, false);
+            let input = match role {
+                Role::Client => &enc.server_compression,
+                Role::Server => &enc.client_compression,
+            };
+            input.started(false).init_decompress(&mut enc.decompress);
         }
     }
 
-    /// Send a disconnect message.
+    /// Our NEWKEYS is written, with the key switched behind it: our
+    /// direction starts anew, compressed as just negotiated.
+    pub(crate) fn keys_sent(&mut self, names: &negotiation::Names, role: Role) {
+        let output = match role {
+            Role::Client => &names.client_compression,
+            Role::Server => &names.server_compression,
+        };
+        let mut authenticated = false;
+        if let Some(ref mut enc) = self.encrypted {
+            authenticated = enc.state.authenticated();
+            match role {
+                Role::Client => enc.client_compression = output.clone(),
+                Role::Server => enc.server_compression = output.clone(),
+            }
+        }
+        output
+            .started(authenticated)
+            .init_compress(self.packet_writer.compress());
+    }
+
     /// Answers the packet being processed with `SSH_MSG_UNIMPLEMENTED`
     /// (RFC 4253, section 11.4), as OpenSSH answers a message it has no
     /// handler for.
@@ -314,6 +344,7 @@ impl<C> CommonSession<C> {
         Ok(())
     }
 
+    /// Send a disconnect message.
     pub fn disconnect(
         &mut self,
         reason: Disconnect,
@@ -329,13 +360,18 @@ impl<C> CommonSession<C> {
         };
         if !self.disconnected {
             self.disconnected = true;
-            if let Some(ref mut enc) = self.encrypted {
-                push_packet!(enc.write, payload(&mut enc.write))?;
-            } else {
-                // Before the first key exchange the packet is framed and
-                // padded here; written to the output as it is, it would
+            match self.encrypted {
+                Some(ref mut enc) if !self.output_held => {
+                    push_packet!(enc.write, payload(&mut enc.write))?;
+                }
+                // A transport layer message: during a key exchange it goes
+                // out at once, sealed with the key in use, and what is held
+                // never does. Before the first keys the packet is framed
+                // and padded here; written to the output as it is, it would
                 // lack its padding length.
-                self.packet_writer.packet(payload)?;
+                _ => {
+                    self.packet_writer.packet(payload)?;
+                }
             }
         }
         Ok(())
@@ -363,9 +399,6 @@ impl<C> CommonSession<C> {
         }
     }
 
-    pub(crate) fn reset_seqn(&mut self) {
-        self.packet_writer.reset_seqn();
-    }
 }
 
 /// What becomes of channel data a peer sent (`Encrypted::take_input_openssh`).
@@ -385,32 +418,6 @@ pub(crate) enum Role {
 }
 
 impl Encrypted {
-    /// Start the compression of both directions anew, as negotiated: the
-    /// client's names are those from the client to the server. A deferred
-    /// one ("zlib@openssh.com") starts once the client is `authenticated`.
-    fn start_compression(
-        &mut self,
-        compress: &mut crate::compression::Compress,
-        role: Role,
-        authenticated: bool,
-    ) {
-        use crate::compression::Compression;
-
-        let (output, input) = match role {
-            Role::Client => (&self.client_compression, &self.server_compression),
-            Role::Server => (&self.server_compression, &self.client_compression),
-        };
-        let started = |compression: &Compression| {
-            if compression.is_deferred() && !authenticated {
-                Compression::None
-            } else {
-                compression.clone()
-            }
-        };
-        started(output).init_compress(compress);
-        started(input).init_decompress(&mut self.decompress);
-    }
-
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel)
             && !channel.local_close_sent
@@ -1239,6 +1246,15 @@ pub enum EncryptedState {
     Authenticated,
 }
 
+impl EncryptedState {
+    fn authenticated(&self) -> bool {
+        matches!(
+            self,
+            EncryptedState::InitCompression | EncryptedState::Authenticated
+        )
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Exchange {
     // All Exchange fields are public protocol values (identifiers,
@@ -1269,7 +1285,9 @@ pub(crate) struct NewKeys {
     pub names: negotiation::Names,
     pub kex: KexAlgorithm,
     pub key: usize,
-    pub cipher: cipher::CipherPair,
+    /// The key of what the peer sends behind its NEWKEYS. The one for our
+    /// own is in use since ours ([`PacketWriter::switch_keys`]).
+    pub opening_key: Box<dyn OpeningKey + Send>,
     pub session_id: CryptoVec,
 }
 

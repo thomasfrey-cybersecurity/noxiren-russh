@@ -400,6 +400,8 @@ pub(crate) struct PacketWriter {
     compress: Compress,
     packet_buffer: Vec<u8>,
     write_buffer: SSHBuffer,
+    /// The packets sealed with `cipher`.
+    sealed: u32,
 }
 
 impl Debug for PacketWriter {
@@ -423,6 +425,7 @@ impl PacketWriter {
             compress,
             packet_buffer: Vec::new(),
             write_buffer: SSHBuffer::new(),
+            sealed: 0,
         }
     }
 
@@ -455,6 +458,7 @@ impl PacketWriter {
     where
         F: FnOnce(&mut Vec<u8>, usize) -> Result<usize, Error>,
     {
+        self.count_packet()?;
         let offset = self.write_buffer.buffer.len();
         let payload_start = offset + Self::PACKET_PREFIX_LEN;
 
@@ -482,6 +486,7 @@ impl PacketWriter {
     }
 
     fn write_compressed_payload_into_output(&mut self, buf: &[u8]) -> Result<(), Error> {
+        self.count_packet()?;
         let offset = self.write_buffer.buffer.len();
         let payload_start = offset + Self::PACKET_PREFIX_LEN;
 
@@ -507,10 +512,19 @@ impl PacketWriter {
         }
     }
 
+    /// Counts a packet before anything of it is written. A key seals each
+    /// sequence number once at most: as in OpenSSH, the connection ends where
+    /// no key exchange replaced the key in time.
+    fn count_packet(&mut self) -> Result<(), Error> {
+        self.sealed = self.sealed.checked_add(1).ok_or(Error::Inconsistent)?;
+        Ok(())
+    }
+
     pub fn packet_raw(&mut self, buf: &[u8]) -> Result<(), Error> {
         if let Some(message_type) = buf.first() {
             debug!("> msg type {message_type:?}, len {}", buf.len());
             if matches!(&self.compress, Compress::None) {
+                self.count_packet()?;
                 self.cipher.write(buf, &mut self.write_buffer);
             } else {
                 self.write_compressed_payload_into_output(buf)?;
@@ -604,16 +618,43 @@ impl PacketWriter {
         &mut self.compress
     }
 
-    pub fn set_cipher(&mut self, cipher: Box<dyn SealingKey + Send>) {
+    /// Write our NEWKEYS, and seal everything behind it with `cipher`.
+    ///
+    /// The two are one step: NEWKEYS is the last packet of the old key. With
+    /// strict key exchange the sequence numbers start again behind it, so
+    /// that one more packet of the old key would take a number, and with it
+    /// a nonce, that key has used. Nothing between them may fail or wait,
+    /// where an error or another message could seal a packet. If NEWKEYS
+    /// cannot be written, nothing has changed.
+    pub(crate) fn switch_keys(
+        &mut self,
+        cipher: Box<dyn SealingKey + Send>,
+        reset_seqn: bool,
+    ) -> Result<(), Error> {
+        self.write_packet(|w| {
+            w.push(msg::NEWKEYS);
+            Ok(())
+        })?;
+        self.set_cipher(cipher);
+        if reset_seqn {
+            self.write_buffer.seqn = Wrapping(0);
+        }
+        Ok(())
+    }
+
+    /// Lets the key in use seal `left` more packets.
+    #[cfg(test)]
+    pub(crate) fn wear_out_key(&mut self, left: u32) {
+        self.sealed = u32::MAX - left;
+    }
+
+    fn set_cipher(&mut self, cipher: Box<dyn SealingKey + Send>) {
         self.cipher = cipher;
+        self.sealed = 0;
         // Every cipher installation starts a new key epoch. In particular,
         // discard the cleartext KEX packets counted before the initial keys
         // were installed as well as the previous encrypted epoch on rekey.
         self.write_buffer.bytes = 0;
-    }
-
-    pub fn reset_seqn(&mut self) {
-        self.write_buffer.seqn = Wrapping(0);
     }
 
     /// The bytes waiting to be written.

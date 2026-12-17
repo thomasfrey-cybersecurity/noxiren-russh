@@ -133,7 +133,6 @@ impl KexCause {
 pub(crate) enum KexProgress<T> {
     NeedsReply {
         kex: T,
-        reset_seqn: bool,
     },
     Done {
         server_host_key: Option<PublicKey>,
@@ -598,6 +597,9 @@ pub(crate) fn compute_keys<D: Digest>(
                         &mac,
                         *local_to_remote_mac,
                     );
+                    #[cfg(test)]
+                    let local_to_remote =
+                        crate::client::key_switch_tests::recorded(local_to_remote, &key, &mac);
 
                     compute_key(remote_to_local, &mut key, remote_to_local_cipher.key_len())?;
                     compute_key(

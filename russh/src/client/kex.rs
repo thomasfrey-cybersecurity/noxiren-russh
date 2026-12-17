@@ -9,6 +9,7 @@ use ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::{Algorithm, Certificate, Mpint, PublicKey, Signature};
 
 use super::IncomingSshPacket;
+use crate::cipher::SealingKey;
 use crate::client::{Config, NewKeys};
 use crate::kex::dh::groups::DhGroup;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause, KexProgress};
@@ -106,6 +107,15 @@ impl ClientKex {
         }
     }
 
+    /// The new keys once our NEWKEYS is written, which put ours in use, and
+    /// the peer's is awaited.
+    pub fn new_keys(&self) -> Option<&NewKeys> {
+        match &self.state {
+            ClientKexState::WaitingForNewKeys { newkeys, .. } => Some(newkeys),
+            _ => None,
+        }
+    }
+
     /// `Created` is "our KEXINIT is out, the peer's has not arrived".
     pub fn peer_kexinit_received(&self) -> bool {
         !matches!(self.state, ClientKexState::Created)
@@ -174,7 +184,7 @@ impl ClientKex {
 
                 if kex.skip_exchange() {
                     // Non-standard no-kex exchange
-                    let newkeys = compute_keys(
+                    let (newkeys, sealing_key) = compute_keys(
                         Vec::new(),
                         kex,
                         names.clone(),
@@ -182,10 +192,7 @@ impl ClientKex {
                         self.cause.session_id(),
                     )?;
 
-                    output.write_packet(|w| {
-                        msg::NEWKEYS.encode(w)?;
-                        Ok(())
-                    })?;
+                    output.switch_keys(sealing_key, false)?;
 
                     return Ok(KexProgress::Done {
                         server_host_certificate: None,
@@ -213,7 +220,6 @@ impl ClientKex {
 
                 Ok(KexProgress::NeedsReply {
                     kex: self,
-                    reset_seqn: false,
                 })
             }
             ClientKexState::WaitingForGexReply { names, mut kex } => {
@@ -263,7 +269,6 @@ impl ClientKex {
 
                 Ok(KexProgress::NeedsReply {
                     kex: self,
-                    reset_seqn: false,
                 })
             }
             ClientKexState::WaitingForDhReply { mut names, mut kex } => {
@@ -281,7 +286,6 @@ impl ClientKex {
                     self.state = ClientKexState::WaitingForDhReply { names, kex };
                     return Ok(KexProgress::NeedsReply {
                         kex: self,
-                        reset_seqn: false,
                     });
                 }
 
@@ -383,7 +387,7 @@ impl ClientKex {
                         signature_blob.to_vec(),
                     )
                 });
-                let newkeys = compute_keys(
+                let (newkeys, sealing_key) = compute_keys(
                     hash,
                     kex,
                     names.clone(),
@@ -391,12 +395,8 @@ impl ClientKex {
                     self.cause.session_id(),
                 )?;
 
-                output.write_packet(|w| {
-                    msg::NEWKEYS.encode(w)?;
-                    Ok(())
-                })?;
-
                 let reset_seqn = newkeys.names.strict_kex() || self.cause.is_strict_rekey();
+                output.switch_keys(sealing_key, reset_seqn)?;
 
                 self.state = ClientKexState::WaitingForNewKeys {
                     server_host_key,
@@ -407,7 +407,6 @@ impl ClientKex {
 
                 Ok(KexProgress::NeedsReply {
                     kex: self,
-                    reset_seqn,
                 })
             }
             ClientKexState::WaitingForNewKeys {
@@ -451,7 +450,7 @@ fn compute_keys(
     names: Names,
     exchange: Exchange,
     session_id: Option<&CryptoVec>,
-) -> Result<NewKeys, Error> {
+) -> Result<(NewKeys, Box<dyn SealingKey + Send>), Error> {
     let session_id_ref: &[u8] = match session_id {
         Some(sid) => sid,
         None => &hash,
@@ -478,14 +477,15 @@ fn compute_keys(
             cv
         }
     };
-    Ok(NewKeys {
+    let newkeys = NewKeys {
         exchange,
         names,
         kex,
         key: 0,
-        cipher: c,
+        opening_key: c.remote_to_local,
         session_id: session_id_cv,
-    })
+    };
+    Ok((newkeys, c.local_to_remote))
 }
 
 #[cfg(test)]
