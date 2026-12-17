@@ -4336,7 +4336,7 @@ impl Session {
                         };
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let terminal_modes = modes.clone();
                             let _ = chan
                                 .send(ChannelMsg::RequestPty {
@@ -4372,7 +4372,7 @@ impl Session {
                         let x11_screen_number = map_err!(u32::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::RequestX11 {
                                     want_reply: true,
@@ -4411,7 +4411,7 @@ impl Session {
                                 .await;
                         };
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::SetEnv {
                                     want_reply: true,
@@ -4428,7 +4428,7 @@ impl Session {
                     }
                     "shell" => {
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::RequestShell { want_reply: true })
                                 .await;
@@ -4438,7 +4438,7 @@ impl Session {
                     }
                     "auth-agent-req@openssh.com" => {
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::AgentForward { want_reply: true })
                                 .await;
@@ -4456,7 +4456,7 @@ impl Session {
                     "exec" => {
                         let req = texts.bytes(r)?;
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::Exec {
                                     want_reply: true,
@@ -4471,7 +4471,7 @@ impl Session {
                         let name = texts.text(r)?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::RequestSubsystem {
                                     want_reply: true,
@@ -4489,7 +4489,7 @@ impl Session {
                         let pix_height = map_err!(u32::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             let _ = chan
                                 .send(ChannelMsg::WindowChange {
                                     col_width,
@@ -4515,7 +4515,7 @@ impl Session {
                     "signal" => {
                         let signal = Sig::from_name(&texts.text(r)?);
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if let Some(chan) = self.reader_of(channel_num) {
                             chan.send(ChannelMsg::Signal {
                                 signal: signal.clone(),
                             })
@@ -4939,6 +4939,12 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// The channel `id`, if somebody still holds its [`Channel`]: what it is
+    /// told is copied only then.
+    fn reader_of(&self, id: ChannelId) -> Option<&crate::channels::ChannelRef> {
+        self.channels.get(&id).filter(|channel| !channel.is_closed())
     }
 
     /// Answer a channel request that only the handler can know.
