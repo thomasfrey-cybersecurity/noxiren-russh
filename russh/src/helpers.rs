@@ -221,8 +221,71 @@ pub fn sign_with_hash_alg(key: &PrivateKeyWithHashAlg, data: &[u8]) -> ssh_key::
                 algorithm: key.algorithm(),
             });
         }
+        // The nonce of RFC 6979 gets fresh randomness (its section 3.6): the
+        // same data signed twice gives two signatures, as with other servers,
+        // and a fault in one of them does not reveal the key.
+        #[cfg(feature = "key-ecdsa")]
+        ssh_key::private::KeypairData::Ecdsa(keypair) => {
+            sign_ecdsa_with_fresh_nonce(keypair, data)?.encoded()?
+        }
         keypair => signature::Signer::try_sign(keypair, data)?.encoded()?,
     })
+}
+
+#[cfg(feature = "key-ecdsa")]
+fn sign_ecdsa_with_fresh_nonce(
+    keypair: &ssh_key::private::EcdsaKeypair,
+    data: &[u8],
+) -> ssh_key::Result<ssh_key::Signature> {
+    use ecdsa::signature::RandomizedSigner;
+    use ssh_key::private::EcdsaKeypair;
+
+    let rng = &mut rand::rng();
+    match keypair {
+        EcdsaKeypair::NistP256 { private, .. } => {
+            let key = p256::ecdsa::SigningKey::from_slice(private.as_ref())?;
+            let signature: p256::ecdsa::Signature = key.try_sign_with_rng(rng, data)?;
+            signature.try_into()
+        }
+        EcdsaKeypair::NistP384 { private, .. } => {
+            let key = p384::ecdsa::SigningKey::from_slice(private.as_ref())?;
+            let signature: p384::ecdsa::Signature = key.try_sign_with_rng(rng, data)?;
+            signature.try_into()
+        }
+        EcdsaKeypair::NistP521 { private, .. } => {
+            let key = p521::ecdsa::SigningKey::from_slice(private.as_ref())?;
+            let signature: p521::ecdsa::Signature = key.try_sign_with_rng(rng, data)?;
+            signature.try_into()
+        }
+    }
+}
+
+#[cfg(all(test, feature = "key-ecdsa"))]
+mod ecdsa_tests {
+    use std::sync::Arc;
+
+    use signature::Verifier;
+    use ssh_encoding::{Decode, Decoder};
+    use ssh_key::{Algorithm, EcdsaCurve, PrivateKey, Signature};
+
+    use super::*;
+
+    /// The same key signs the same data with another nonce every time, and
+    /// every signature holds.
+    #[test]
+    fn two_ecdsa_signatures_over_the_same_data_differ() {
+        for curve in [EcdsaCurve::NistP256, EcdsaCurve::NistP384, EcdsaCurve::NistP521] {
+            let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ecdsa { curve }).unwrap();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+            let [one, two] = [(); 2].map(|()| sign_with_hash_alg(&key, b"data").unwrap());
+            assert_ne!(one, two, "{curve}");
+            for signature in [one, two] {
+                let signature = Signature::decode(&mut Decoder::new(&signature[..]).unwrap()).unwrap();
+                let public = key.public_key().key_data();
+                public.verify(b"data", &signature).expect("a signature that holds");
+            }
+        }
+    }
 }
 
 mod algorithm {
