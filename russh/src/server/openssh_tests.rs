@@ -932,6 +932,22 @@ async fn a_channel_that_is_to_be_closed_does_not_hold_up_the_session() {
         session.flush_pending(id).unwrap();
         let channel = &session.common.encrypted.as_ref().unwrap().channels[&id];
         assert!(channel.local_close_sent);
+
+        // Data for it is dropped from then on, and the client's close ends it.
+        let after_close = async {
+            for _ in 0..unread + 10 {
+                let mut packet = incoming(data(id.0, 1));
+                reply(&mut session, &mut handler, &mut packet).await.unwrap();
+            }
+            let mut close = incoming(message(CLOSE, &[id.0]));
+            reply(&mut session, &mut handler, &mut close).await.unwrap();
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), after_close).await;
+        waited.expect("held up by data");
+        assert!(session.channels.is_empty());
+        while let Ok(left) = handler.0[0].read_half.receiver.try_recv() {
+            assert!(!matches!(left, ChannelMsg::Data { .. }));
+        }
     }
 }
 

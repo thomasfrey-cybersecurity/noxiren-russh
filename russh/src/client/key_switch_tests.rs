@@ -433,10 +433,10 @@ mod tests {
     }
 
     /// A KEXINIT may be as large as a packet. The connection does not keep
-    /// those of its first exchange, only the host key, which the client
-    /// may name when it authenticates.
+    /// those of an exchange that is over, of the first one only the host key,
+    /// which the client may name when it authenticates.
     #[tokio::test]
-    async fn the_first_kexinits_are_not_kept() {
+    async fn kexinits_are_not_kept() {
         let mut pair = Pair::new(&one_suite(), true);
         pair.server.begin_rekey().unwrap();
         pair.client.begin_rekey().unwrap();
@@ -447,6 +447,18 @@ mod tests {
         assert!(!exchange.server_host_key.is_empty());
         assert!(exchange.client_kex_init.is_empty());
         assert!(exchange.server_kex_init.is_empty());
+
+        // Nor those of a later one.
+        pair.login();
+        pair.client.begin_rekey().unwrap();
+        pair.written().await;
+        pair.up_to_newkeys().await;
+        pair.rest().await;
+        assert!(!pair.server.kex.active() && !pair.client.kex.active());
+        for enc in [&pair.server.common.encrypted, &pair.client.common.encrypted] {
+            let exchange = enc.as_ref().unwrap().exchange.as_ref().unwrap();
+            assert!(exchange.client_kex_init.is_empty() && exchange.server_kex_init.is_empty());
+        }
     }
 
     /// Where NEWKEYS cannot be written, the key stays as it is and the

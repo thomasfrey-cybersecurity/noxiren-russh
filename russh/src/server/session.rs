@@ -855,8 +855,19 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn run<H, R>(
+    pub(crate) async fn run<H, R>(self, stream: SshRead<R>, handler: H) -> Result<(), H::Error>
+    where
+        H: Handler + Send + 'static,
+        R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.run_from(SSHBuffer::new(), stream, handler).await
+    }
+
+    /// As [`Self::run`], with `buffer` for what is read, which counts the
+    /// client's packets.
+    async fn run_from<H, R>(
         mut self,
+        mut buffer: SSHBuffer,
         stream: SshRead<R>,
         mut handler: H,
     ) -> Result<(), H::Error>
@@ -867,7 +878,6 @@ impl Session {
         self.flush()?;
 
         let (stream_read, mut stream_write) = stream.split();
-        let mut buffer = SSHBuffer::new();
         if self.common.config.openssh_connection {
             buffer.max_packet_len = crate::cipher::MAXIMUM_PACKET_LEN_BASELINE;
         }
@@ -2228,9 +2238,7 @@ pub(crate) mod tests {
     use crate::compression::{Compression, Decompress};
     use crate::kex::{KEXES, NONE, SessionKexState};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    #[cfg(feature = "flate2")]
-    use crate::sshbuffer::IncomingSshPacket;
-    use crate::sshbuffer::{PacketWriter, SSHBuffer};
+    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2638,6 +2646,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// Strict key exchange counts on the sequence numbers of the first one:
+    /// they do not come round in it.
+    #[tokio::test]
+    async fn the_numbers_of_the_first_key_exchange_do_not_come_round() {
+        for before in [0, u32::MAX] {
+            let mut session = authenticated_session();
+            allow_rekey(&mut session, crate::Limits::default());
+            session.common.encrypted = None;
+            session.begin_rekey().unwrap();
+            let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+            let mut writer = PacketWriter::clear();
+            for message in [msg::IGNORE, msg::DISCONNECT] {
+                writer.packet_raw(&[message]).unwrap();
+            }
+            writer.flush_into(&mut peer).await.unwrap();
+            let mut buffer = SSHBuffer::new();
+            buffer.seqn = Wrapping(before);
+            let ended = session.run_from(buffer, SshRead::new(stream), TestHandler).await;
+            match before {
+                0 => assert!(ended.is_ok(), "{ended:?}"),
+                _ => assert!(matches!(ended, Err(crate::Error::Inconsistent)), "{ended:?}"),
+            }
+        }
+    }
+
+    /// The number before 0 is the last, also in a strict key exchange: for a
+    /// KEXINIT that is not the first packet, and for a message behind it.
+    #[tokio::test]
+    async fn the_number_before_zero_is_the_last() {
+        let strict = b"curve25519-sha256,kex-strict-c-v00@openssh.com";
+        for kexinit_at in [0, 1] {
+            let mut session = authenticated_session();
+            allow_rekey(&mut session, crate::Limits::default());
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            let key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519);
+            config.keys = vec![key.unwrap()];
+            session.common.encrypted = None;
+            session.begin_rekey().unwrap();
+            let incoming = |buffer, number| IncomingSshPacket {
+                buffer,
+                seqn: Wrapping(number),
+            };
+            let mut kexinit = incoming(client_kexinit_with(strict), kexinit_at);
+            let taken = super::super::reply(&mut session, &mut TestHandler, &mut kexinit).await;
+            if kexinit_at == 1 {
+                taken.unwrap();
+                let mut behind = incoming(vec![msg::IGNORE], 0);
+                let mut handler = TestHandler;
+                super::super::reply(&mut session, &mut handler, &mut behind).await.unwrap();
+                assert_eq!(session.common.received_seqn, u32::MAX);
+                continue;
+            }
+            let last = u32::MAX as usize;
+            assert!(
+                matches!(
+                    taken,
+                    Err(crate::Error::StrictKeyExchangeViolation { sequence_number, .. })
+                        if sequence_number == last
+                ),
+                "{taken:?}"
+            );
+        }
+    }
+
+    /// A packet takes over the memory it was read into.
+    #[test]
+    fn a_packet_is_not_copied() {
+        let mut session = authenticated_session();
+        let mut buffer = incoming_packet(vec![msg::IGNORE; 200_000]);
+        let memory = buffer.buffer.as_ptr();
+        let packet = session.maybe_decompress(&mut buffer).unwrap();
+        assert_eq!(packet.buffer, [msg::IGNORE; 200_000]);
+        assert_eq!(packet.buffer.as_ptr(), memory);
+        assert_eq!(buffer.buffer.capacity(), 0);
+    }
+
     /// What follows USERAUTH_SUCCESS is compressed, also before the client
     /// sends anything more.
     #[cfg(feature = "flate2")]
@@ -2812,9 +2896,14 @@ pub(crate) mod tests {
 
     /// A KEXINIT the sessions of these tests have all algorithms of.
     fn client_kexinit() -> Vec<u8> {
+        client_kexinit_with(b"curve25519-sha256")
+    }
+
+    /// As [`client_kexinit`], with the key exchange methods `kex`.
+    fn client_kexinit_with(kex: &[u8]) -> Vec<u8> {
         super::super::openssh_tests::kexinit_of(
             [
-                b"curve25519-sha256",
+                kex,
                 b"ssh-ed25519",
                 b"chacha20-poly1305@openssh.com",
                 b"chacha20-poly1305@openssh.com",
