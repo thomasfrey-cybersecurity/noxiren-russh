@@ -84,60 +84,6 @@ enum Exit<'a> {
     Signal(Sig, bool, &'a str, &'a str),
 }
 
-/// The software and version a client's identification names, after
-/// "SSH-2.0-", which OpenSSH's `compat_banner` matches.
-fn client_software(client_id: &[u8]) -> &[u8] {
-    client_id
-        .splitn(3, |byte| *byte == b'-')
-        .nth(2)
-        .unwrap_or_default()
-}
-
-/// Whether sshd counts the client as a recent OpenSSH (`SSH_NEW_OPENSSH` in
-/// OpenSSH's `compat.c`): it alone gets `eow@openssh.com`.
-pub(crate) fn recent_openssh(client_id: &[u8]) -> bool {
-    let software = client_software(client_id);
-    software.starts_with(b"OpenSSH")
-        && ![b"OpenSSH_2".as_slice(), b"OpenSSH_3", b"OpenSSH_4"]
-            .iter()
-            .any(|old| software.starts_with(old))
-}
-
-/// Whether sshd lets the client send extended data after its end of file
-/// (`SSH_BUG_EXTEOF` in OpenSSH's `compat.c`).
-pub(crate) fn extended_data_after_eof(client_id: &[u8]) -> bool {
-    let software = client_software(client_id);
-    [
-        b"OpenSSH_2.".as_slice(),
-        b"OpenSSH_3.0",
-        b"OpenSSH_3.1",
-        b"Sun_SSH_1.0",
-    ]
-    .iter()
-    .any(|old| software.starts_with(old))
-}
-
-/// The clients sshd does not announce its host keys to, since they cannot
-/// cope with it (`SSH_BUG_HOSTKEYS` in OpenSSH's `compat.c`).
-fn spared_host_keys(client_id: &[u8]) -> bool {
-    const SPARED: [&[u8]; 12] = [
-        b"Cisco-1.",
-        b"TeraTerm SSH",
-        b"TTSSH/1.5.",
-        b"TTSSH/2.1",
-        b"TTSSH/2.2",
-        b"TTSSH/2.3",
-        b"TTSSH/2.4",
-        b"TTSSH/2.5",
-        b"TTSSH/2.6",
-        b"TTSSH/2.70",
-        b"TTSSH/2.71",
-        b"TTSSH/2.72",
-    ];
-    let software = client_software(client_id);
-    SPARED.iter().any(|name| software.starts_with(name))
-}
-
 /// Write the `hostkeys-00@openssh.com` announcement of `keys`, if any.
 fn write_host_keys(keys: &[crate::keys::PrivateKey], write: &mut Vec<u8>) -> Result<(), Error> {
     if keys.is_empty() {
@@ -1453,12 +1399,19 @@ impl Session {
     /// This message is informational and does not affect the SSH session
     /// state. Most clients (e.g., OpenSSH) will only display the message
     /// if verbose mode is enabled.
+    ///
+    /// With [`Config::openssh_connection`](super::Config::openssh_connection)
+    /// nothing is sent to the clients sshd sends none to, for what they name
+    /// as their software.
     pub fn debug(
         &mut self,
         always_display: bool,
         message: &str,
         language_tag: &str,
     ) -> Result<(), Error> {
+        if self.common.config.openssh_connection && compat::no_debug(&self.common.remote_sshid) {
+            return Ok(());
+        }
         self.common.debug(always_display, message, language_tag)
     }
 
@@ -1600,7 +1553,7 @@ impl Session {
     /// [`Config::openssh_connection`] only to a recent OpenSSH client, as
     /// sshd, and only while the client's input to the channel is open.
     pub fn end_of_write(&mut self, channel: ChannelId) -> Result<(), Error> {
-        if self.common.config.openssh_connection && !recent_openssh(&self.common.remote_sshid) {
+        if self.common.config.openssh_connection && !compat::recent_openssh(&self.common.remote_sshid) {
             return Ok(());
         }
         if let Some(ref mut enc) = self.common.encrypted
@@ -1704,7 +1657,7 @@ impl Session {
     }
 
     pub(crate) fn announce_host_keys(&mut self) -> Result<(), Error> {
-        if spared_host_keys(&self.common.remote_sshid) {
+        if compat::spared_host_keys(&self.common.remote_sshid) {
             return Ok(());
         }
         if let Some(ref mut enc) = self.common.encrypted {

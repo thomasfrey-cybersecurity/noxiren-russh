@@ -36,7 +36,7 @@ use crate::parsing::{
     ChannelOpenConfirmation, ChannelType, OpenChannelMessage, PeerNames, c_string, ensure_end,
 };
 use crate::session::InputUse;
-use super::session::extended_data_after_eof;
+use super::compat::extended_data_after_eof;
 
 /// What [`Config::openssh_connection`](super::Config::openssh_connection)
 /// makes of a message before it is handled.
@@ -4883,7 +4883,7 @@ impl Session {
                         1 | 2 => "Server has rejected tunnel device forwarding",
                         _ => "Unsupported tunnel device mode.",
                     };
-                    self.common.debug(false, text, "")?;
+                    self.debug(false, text, "")?;
                 }
                 reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 Ok(())

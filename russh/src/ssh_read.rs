@@ -52,16 +52,6 @@ impl ReadSshIdBuffer {
         None
     }
 
-    /// What was read, up to the end of the line.
-    fn first_line(&self) -> &[u8] {
-        self.buf
-            .get(..self.total)
-            .unwrap_or_default()
-            .split(|byte| matches!(byte, b'\r' | b'\n'))
-            .next()
-            .unwrap_or_default()
-    }
-
     fn discard_line(&mut self) {
         let remaining = self.total - self.bytes_read;
         self.buf.copy_within(self.bytes_read..self.total, 0);
@@ -76,18 +66,43 @@ impl std::fmt::Debug for ReadSshIdBuffer {
     }
 }
 
-/// Whether an identification names a version of the protocol that is neither
-/// 2.x nor 1.99.
-fn names_another_major_version(line: &[u8]) -> bool {
-    let version = || {
-        let mut parts = std::str::from_utf8(line.strip_prefix(b"SSH-")?)
-            .ok()?
-            .splitn(2, '-');
-        let (major, minor) = parts.next()?.split_once('.')?;
-        let software = parts.next()?;
-        (!software.is_empty()).then_some((major.parse::<i32>().ok()?, minor.parse::<i32>().ok()?))
-    };
-    version().is_some_and(|version| version.0 != 2 && version != (1, 99))
+/// The longest identification OpenSSH reads, without its line end.
+const OPENSSH_ID_MAX_LEN: usize = 8192;
+
+/// What sshd tells a client whose identification it cannot read.
+const INVALID_ID: &str = "Invalid SSH identification string.";
+
+/// The major and the minor version and the software an identification names,
+/// as OpenSSH reads it: `sscanf` with `SSH-%d.%d-%[^\n]`, for which a number
+/// may have spaces and a sign before it and wraps around.
+pub(crate) fn parse_id(line: &[u8]) -> Option<(i32, i32, &[u8])> {
+    fn number<'a>(text: &'a [u8]) -> Option<(i32, &'a [u8])> {
+        let space = |byte: &u8| matches!(byte, b' ' | b'\t'..=b'\r');
+        let text = text.get(text.iter().take_while(|byte| space(byte)).count()..)?;
+        let (negative, text) = match text.split_first()? {
+            (b'-', rest) => (true, rest),
+            (b'+', rest) => (false, rest),
+            _ => (false, text),
+        };
+        let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let (digits, rest) = text.split_at_checked(digits)?;
+        if digits.is_empty() {
+            return None;
+        }
+        // `strtol`, cut to an int.
+        let number = digits.iter().fold(0i64, |number, digit| {
+            let digit = i64::from(digit - b'0');
+            number
+                .saturating_mul(10)
+                .saturating_add(if negative { -digit } else { digit })
+        });
+        Some((number as i32, rest))
+    }
+
+    let (major, rest) = number(line.strip_prefix(b"SSH-")?)?;
+    let (minor, rest) = number(rest.strip_prefix(b".")?)?;
+    let software = rest.strip_prefix(b"-")?;
+    (!software.is_empty()).then_some((major, minor, software))
 }
 
 /// SshRead<R> is the same as R, plus a small buffer in the beginning to
@@ -172,16 +187,34 @@ impl<R: AsyncRead + Unpin> SshRead<R> {
         self.read_ssh_id_inner(false).await
     }
 
-    /// What OpenSSH's sshd tells a client whose identification it refuses,
-    /// about the line read last.
+    /// Reads the client's identification as OpenSSH's sshd does
+    /// (`kex_exchange_identification`): byte by byte, so that nothing behind
+    /// it is read if it is refused. An inner error is a refusal, with what to
+    /// tell the client. At most [`OPENSSH_ID_MAX_LEN`] bytes are kept.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn refusal(&self) -> &'static str {
-        let line = self.id.as_ref().map(ReadSshIdBuffer::first_line);
-        if line.is_some_and(names_another_major_version) {
-            "Protocol major versions differ."
-        } else {
-            "Invalid SSH identification string."
+    pub(crate) async fn read_client_id_as_openssh(
+        &mut self,
+    ) -> Result<Result<Vec<u8>, &'static str>, Error> {
+        let mut line = Vec::new();
+        let mut line_ends = false;
+        loop {
+            let mut byte = [0];
+            if AsyncReadExt::read(&mut self.r, &mut byte).await? == 0 {
+                return Err(Error::Disconnect);
+            }
+            match byte {
+                [b'\n'] => break,
+                [b'\r'] => line_ends = true,
+                [0] => return Ok(Err(INVALID_ID)),
+                _ if line_ends || line.len() == OPENSSH_ID_MAX_LEN => return Ok(Err(INVALID_ID)),
+                [byte] => line.push(byte),
+            }
         }
+        Ok(match parse_id(&line) {
+            None => Err(INVALID_ID),
+            Some((2, _, _) | (1, 99, _)) => Ok(line),
+            Some(_) => Err("Protocol major versions differ."),
+        })
     }
 
     async fn read_ssh_id_inner(&mut self, allow_pre_banner_lines: bool) -> Result<&[u8], Error> {
@@ -261,6 +294,27 @@ mod tests {
 
         let received = read.read_ssh_id().await.unwrap();
         assert_eq!(received, b"SSH-2.0-OpenSSH_10.2");
+    }
+
+    /// Beyond what the recorded answers of sshd show.
+    #[test]
+    fn versions_are_read_as_sscanf_reads_them() {
+        for (line, parsed) in [
+            (&b"SSH-2.0-x"[..], Some((2, 0, &b"x"[..]))),
+            (b"SSH-\t 2. +99-x y", Some((2, 99, b"x y"))),
+            (b"SSH-2.-1--", Some((2, -1, b"-"))),
+            (b"SSH-4294967298.0-x", Some((2, 0, b"x"))),
+            (b"SSH-99999999999999999999.0-x", Some((-1, 0, b"x"))),
+            (b"SSH-2 .0-x", None),
+            (b"SSH-2.0 -x", None),
+            (b"SSH-2.0-", None),
+            (b"SSH-+.0-x", None),
+            (b"SSH-2", None),
+            (b"SSH-", None),
+            (b"ssh-2.0-x", None),
+        ] {
+            assert_eq!(parse_id(line), parsed, "{:?}", String::from_utf8_lossy(line));
+        }
     }
 
     #[tokio::test]

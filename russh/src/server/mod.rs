@@ -61,6 +61,7 @@ mod session;
 #[cfg(all(test, feature = "flate2"))]
 pub(crate) use self::session::tests::authenticated_session;
 pub use self::session::*;
+mod compat;
 mod dispatch;
 mod encrypted;
 mod ext_info;
@@ -1542,15 +1543,16 @@ where
         window_grants: server::session::WindowGrants::default(),
     };
 
-    let openssh = config.openssh_connection;
-    let common = match read_ssh_id(config, &mut stream).await {
-        Err(Error::Version) if openssh => {
-            let text = format!("{}\r\n", stream.refusal());
-            map_err!(stream.write_all(text.as_bytes()).await)?;
-            map_err!(stream.flush().await)?;
+    let common = match read_ssh_id(config, &mut stream).await? {
+        Ok(common) => common,
+        Err(refused) => {
+            if let Some(text) = refused {
+                let text = format!("{text}\r\n");
+                map_err!(stream.write_all(text.as_bytes()).await)?;
+                map_err!(stream.flush().await)?;
+            }
             return Err(Error::Version.into());
         }
-        common => common?,
     };
     let mut session = Session {
         target_window_size: common.config.window_size,
@@ -1578,14 +1580,28 @@ where
     Ok((handle, session.run(stream, handler)))
 }
 
+/// Reads the client's identification. An inner error is a refusal, with what
+/// to tell the client before the connection ends.
 async fn read_ssh_id<R: AsyncRead + Unpin>(
     config: Arc<Config>,
     read: &mut SshRead<R>,
-) -> Result<CommonSession<Arc<Config>>, Error> {
+) -> Result<Result<CommonSession<Arc<Config>>, Option<&'static str>>, Error> {
+    let openssh = config.openssh_connection;
+    let sshid = async {
+        if openssh {
+            return read.read_client_id_as_openssh().await;
+        }
+        Ok(Ok(read.read_client_ssh_id().await?.to_vec()))
+    };
     let sshid = if let Some(t) = config.inactivity_timeout {
-        tokio::time::timeout(t, read.read_client_ssh_id()).await??
+        tokio::time::timeout(t, sshid).await??
     } else {
-        read.read_client_ssh_id().await?
+        sshid.await?
+    };
+    let sshid = match sshid {
+        Ok(sshid) if openssh && compat::looks_for_servers(&sshid) => return Ok(Err(None)),
+        Ok(sshid) => sshid,
+        Err(text) => return Ok(Err(Some(text))),
     };
 
     let mut packet_writer = PacketWriter::clear();
@@ -1607,9 +1623,9 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
         alive_timeouts: 0,
         received_data: false,
         received_seqn: 0,
-        remote_sshid: sshid.into(),
+        remote_sshid: sshid,
     };
-    Ok(session)
+    Ok(Ok(session))
 }
 
 pub(crate) async fn reply<H: Handler + Send>(

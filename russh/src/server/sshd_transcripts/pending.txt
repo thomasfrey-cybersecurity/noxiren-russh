@@ -57,34 +57,6 @@ global, socket cancel, a byte behind it
 global, socket forward, a byte behind it
 global, socket forward, not UTF-8
 global, zero at the end of the name
-identification, 254 bytes
-identification, 300 bytes
-identification, 8190 bytes
-identification, 8191 bytes
-identification, 8191 bytes and no end
-identification, 8192 bytes
-identification, 8192 bytes and no end
-identification, 8193 bytes and no end
-identification, 8193 bytes of another protocol
-identification, bare carriage return and no end
-identification, empty line
-identification, inner carriage return
-identification, inner carriage return and no end
-identification, inner zero
-identification, inner zero and no end
-identification, leading spaces
-identification, leading zero
-identification, leading zeros
-identification, line before
-identification, mapper
-identification, mapper within
-identification, minor version
-identification, minor version 99
-identification, no software
-identification, not UTF-8
-identification, overflow
-identification, probe
-identification, signs
 open, auth-agent, a byte behind it
 open, direct-streamlocal, not UTF-8
 open, direct-tcpip, closed port
@@ -94,14 +66,6 @@ open, direct-tcpip, zero at the end of the host
 open, direct-tcpip, zero in the host
 open, forwarded-streamlocal, no body
 open, forwarded-tcpip, no body
-open, tun, mode 1 for 3.0.1
-open, tun, mode 1 for 3.0.5p1
-open, tun, mode 1 for Twisted
-open, tun, mode 1 for TwistedConch
-open, tun, mode 5 for 3.0.1
-open, tun, mode 5 for 3.0.5p1
-open, tun, mode 5 for Twisted
-open, tun, mode 5 for TwistedConch
 open, x11, no body
 order, after the login: CHANNEL_FAILURE
 order, after the login: CHANNEL_FAILURE, a byte behind it

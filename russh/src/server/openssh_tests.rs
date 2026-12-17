@@ -1219,7 +1219,7 @@ fn extended_data_after_the_end_of_file_is_for_old_clients() {
         (b"SSH-2.0", false),
     ] {
         assert_eq!(
-            crate::server::session::extended_data_after_eof(client_id),
+            crate::server::compat::extended_data_after_eof(client_id),
             allowed
         );
     }
