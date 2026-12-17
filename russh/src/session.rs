@@ -224,15 +224,17 @@ impl<C> CommonSession<C> {
     }
 
     /// The channel the channel message `message` is for, if we closed it and
-    /// the peer has not yet.
-    pub(crate) fn closed_channel_of(&self, message: &[u8]) -> Option<ChannelId> {
+    /// the peer has not yet, and whether the peer was told: our close may
+    /// still wait behind data for the peer's window.
+    pub(crate) fn closed_channel_of(&self, message: &[u8]) -> Option<(ChannelId, bool)> {
         let (&kind, body) = message.split_first()?;
         if !(msg::CHANNEL_WINDOW_ADJUST..=msg::CHANNEL_FAILURE).contains(&kind) {
             return None;
         }
         let id = ChannelId(u32::from_be_bytes(*body.first_chunk()?));
         let channel = self.encrypted.as_ref()?.channels.get(&id)?;
-        channel.local_close_sent.then_some(id)
+        let told = channel.local_close_sent;
+        (told || channel.pending_close).then_some((id, told))
     }
 
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid

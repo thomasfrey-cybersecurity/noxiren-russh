@@ -510,9 +510,9 @@ impl Session {
         client: &mut H,
         buf: &[u8],
     ) -> Result<(), H::Error> {
-        if let Some(id) = self.common.closed_channel_of(buf) {
+        if let Some((id, told)) = self.common.closed_channel_of(buf) {
             // Whatever the peer still had to send is for nobody.
-            if matches!(
+            if told && matches!(
                 buf.first(),
                 Some(&(msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA))
             ) {

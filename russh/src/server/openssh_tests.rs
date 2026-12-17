@@ -799,11 +799,7 @@ async fn a_large_ping_is_answered_without_a_copy() {
     Arc::get_mut(&mut session.common.config).unwrap().openssh_connection = true;
     let mut ping = vec![msg::PING];
     encode_string(&mut ping, &vec![b'x'; LARGE]);
-    let mut packet = IncomingSshPacket {
-        buffer: ping,
-        seqn: Wrapping(1),
-    };
-    reply(&mut session, &mut TestEnd, &mut packet).await.unwrap();
+    reply(&mut session, &mut TestEnd, &mut incoming(ping)).await.unwrap();
     assert_eq!(session.common.encrypted.as_ref().unwrap().write.capacity(), 0);
     let output = &session.common.packet_writer.buffer().buffer;
     assert!(output.len() > LARGE);
@@ -859,11 +855,7 @@ async fn output_is_for_the_channel_of_its_time() {
     for number in [7, 1 << 21, 32768] {
         push_u32(&mut open, number);
     }
-    let mut packet = IncomingSshPacket {
-        buffer: open,
-        seqn: Wrapping(1),
-    };
-    reply(&mut session, &mut Accepting, &mut packet).await.unwrap();
+    reply(&mut session, &mut Accepting, &mut incoming(open)).await.unwrap();
     let waits = |session: &Session| {
         let enc = session.common.encrypted.as_ref().unwrap();
         enc.channels[&ChannelId(0)].has_pending_data()
@@ -872,6 +864,74 @@ async fn output_is_for_the_channel_of_its_time() {
         let message = session.receiver.try_recv().unwrap();
         session.dispatch_msg(message).unwrap();
         assert_eq!(waits(&session), early);
+    }
+}
+
+/// The packet of `payload` as the session takes it.
+fn incoming(payload: Vec<u8>) -> IncomingSshPacket {
+    IncomingSshPacket {
+        buffer: payload,
+        seqn: Wrapping(1),
+    }
+}
+
+/// A channel the application closed and does not read any more does not hold
+/// up the session, also while output waits that goes before the close.
+#[tokio::test]
+async fn a_channel_that_is_to_be_closed_does_not_hold_up_the_session() {
+    struct Keeps(Vec<Channel<Msg>>);
+
+    impl Handler for Keeps {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            self.0.push(channel);
+            Ok(())
+        }
+    }
+
+    for openssh in [true, false] {
+        let mut handler = Keeps(Vec::new());
+        let mut session = authenticated_session();
+        let config = Arc::get_mut(&mut session.common.config).unwrap();
+        config.openssh_connection = openssh;
+        let unread = config.channel_buffer_size;
+        let mut open = vec![OPEN];
+        encode_string(&mut open, b"session");
+        for number in [0, 0, 32768] {
+            push_u32(&mut open, number);
+        }
+        reply(&mut session, &mut handler, &mut incoming(open)).await.unwrap();
+        while let Ok(message) = session.priority_receiver.try_recv() {
+            session.dispatch_msg(message).unwrap();
+        }
+        let id = handler.0[0].id();
+        session.data(id, "x").unwrap();
+        session.eof(id).unwrap();
+        session.close(id).unwrap();
+        session.flush().unwrap();
+        let mut request = request(id.0, b"signal", false);
+        encode_string(&mut request, b"TERM");
+        let requests = async {
+            for _ in 0..unread + 10 {
+                let mut packet = incoming(request.clone());
+                reply(&mut session, &mut handler, &mut packet).await.unwrap();
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), requests).await;
+        waited.expect("held up");
+        // The window still lets out what waits, and the close behind it.
+        let mut adjust = incoming(message(WINDOW_ADJUST, &[id.0, 2]));
+        reply(&mut session, &mut handler, &mut adjust).await.unwrap();
+        session.flush_pending(id).unwrap();
+        let channel = &session.common.encrypted.as_ref().unwrap().channels[&id];
+        assert!(channel.local_close_sent);
     }
 }
 

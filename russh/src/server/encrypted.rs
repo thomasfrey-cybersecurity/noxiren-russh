@@ -526,9 +526,9 @@ impl Session {
                     }
                 }
                 // With `openssh_connection` they were ignored above.
-                if let Some(id) = self.common.closed_channel_of(buf) {
+                if let Some((id, told)) = self.common.closed_channel_of(buf) {
                     // Whatever the peer still had to send is for nobody.
-                    if matches!(
+                    if told && matches!(
                         buf.first(),
                         Some(&(crate::msg::CHANNEL_DATA | crate::msg::CHANNEL_EXTENDED_DATA))
                     ) {
