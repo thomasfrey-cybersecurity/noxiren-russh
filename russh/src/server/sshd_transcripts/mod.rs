@@ -18,6 +18,7 @@ use super::openssh_tests::{kexinit_of, name_of};
 use crate::tests::raw_no_crypto::encode_string;
 
 mod client;
+mod memory;
 mod probes;
 mod server;
 mod show;

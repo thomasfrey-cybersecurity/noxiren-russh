@@ -296,9 +296,17 @@ impl Client {
                 _ => " [zlib]".to_owned(),
             };
             let mut inflated = Vec::with_capacity(1 << 20);
-            inflate
-                .decompress_vec(&payload, &mut inflated, FlushDecompress::Sync)
-                .unwrap();
+            // It may keep back some of what it has, until it is asked again.
+            let before = inflate.total_in();
+            loop {
+                let (taken, given) = ((inflate.total_in() - before) as usize, inflated.len());
+                inflate
+                    .decompress_vec(&payload[taken..], &mut inflated, FlushDecompress::Sync)
+                    .unwrap();
+                if inflated.len() == given && taken == payload.len() {
+                    break;
+                }
+            }
             payload = inflated;
         }
         Some(Event::Packet(payload, shown))

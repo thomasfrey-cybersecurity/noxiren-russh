@@ -85,7 +85,7 @@ fn refusal() -> Auth {
     }
 }
 
-fn config() -> Config {
+pub(super) fn config() -> Config {
     Config {
         server_id: SshId::Standard(Cow::Borrowed("SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4")),
         methods: methods(),
