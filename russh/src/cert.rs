@@ -46,18 +46,19 @@ impl PublicKeyOrCertificate {
     pub(crate) fn decode(pubkey_algo: &str, buf: &[u8]) -> Result<Self, ssh_key::Error> {
         crate::keys::key::check_cert_nesting(buf)?;
         let mut reader = ssh_encoding::Decoder::new(buf)?;
-        match Algorithm::new_certificate_ext(pubkey_algo) {
+        let decoded = match Algorithm::new_certificate_ext(pubkey_algo) {
             Ok(Algorithm::Other(_)) | Err(ssh_key::Error::Encoding(_)) => {
                 // Did not match a known cert algorithm
-                Ok(PublicKeyOrCertificate::PublicKey {
+                PublicKeyOrCertificate::PublicKey {
                     key: KeyData::decode(&mut reader)?.into(),
                     hash_alg: Algorithm::new(pubkey_algo)?.hash_alg(),
-                })
+                }
             }
-            _ => Ok(PublicKeyOrCertificate::Certificate(Certificate::decode(
-                &mut reader,
-            )?)),
-        }
+            _ => PublicKeyOrCertificate::Certificate(Certificate::decode(&mut reader)?),
+        };
+        // With more behind it, it is not the encoding of a key.
+        reader.ensure_finished()?;
+        Ok(decoded)
     }
 
     pub fn public_key(&self) -> PublicKey {

@@ -1,14 +1,3 @@
-EXT_INFO, in-auth 0
-EXT_INFO, in-auth 0 with a zero
-EXT_INFO, in-auth and a login at once
-EXT_INFO, in-auth and another service
-EXT_INFO, in-auth twice
-EXT_INFO, not announced
-EXT_INFO, others and in-auth
-EXT_INFO, twice
-KEXINIT, the client's markers first
-KEXINIT, zero at the end of the ciphers
-KEXINIT, zero for the languages
 channel, a program behind a shut window
 channel, both streams gather behind a shut window
 channel, close behind a shut window
@@ -68,12 +57,6 @@ global, socket cancel, a byte behind it
 global, socket forward, a byte behind it
 global, socket forward, not UTF-8
 global, zero at the end of the name
-guess, another method, KEXINIT
-guess, another method, KEX_ECDH_INIT
-guess, another method, NEWKEYS
-guess, another method, SERVICE_REQUEST
-guess, another method, type 34
-guess, another method, type 49
 identification, 254 bytes
 identification, 300 bytes
 identification, 8190 bytes
@@ -102,54 +85,6 @@ identification, not UTF-8
 identification, overflow
 identification, probe
 identification, signs
-key, RSA as ssh-rsa and a byte
-key, a stranger's, bound, another host key
-key, a stranger's, bound, host key x
-key, a stranger's, bound, no host key
-key, a stranger's, bound, query and a byte
-key, a stranger's, signature empty
-key, a stranger's, signature of an unknown algorithm
-key, a stranger's, signature short
-key, a stranger's, signature with a byte behind it
-key, a stranger's, signature x
-key, algorithm zero at the end
-key, algorithm zero at the end and a byte
-key, algorithm zero at the end, signature x
-key, algorithm zero inside
-key, algorithm zero inside and a byte
-key, algorithm zero inside, signature x
-key, blob with a byte behind it
-key, blob with a byte behind it and a byte
-key, bound, another host key
-key, bound, host key x
-key, bound, no host key
-key, bound, query
-key, bound, query and a byte
-key, bound, signed
-key, query
-key, signature empty
-key, signature of an unknown algorithm
-key, signature of another algorithm
-key, signature short
-key, signature with a byte behind it
-key, signature wrong
-key, signature x
-key, signed
-key, user nobody, algorithm not UTF-8
-key, user nobody, algorithm unknown and a byte
-key, user nobody, blob x
-key, user nobody, bound to another host key
-key, user nobody, query
-key, user nobody, signature x
-key, user nobody, signed
-key, user not UTF-8, algorithm not UTF-8
-key, user not UTF-8, algorithm unknown and a byte
-key, user not UTF-8, blob x
-key, user not UTF-8, bound to another host key
-key, user not UTF-8, query
-key, user not UTF-8, signature x
-key, user not UTF-8, signed
-loose, the client's NEWKEYS comes late
 open, auth-agent, a byte behind it
 open, direct-streamlocal, not UTF-8
 open, direct-tcpip, closed port
@@ -168,245 +103,21 @@ open, tun, mode 5 for 3.0.5p1
 open, tun, mode 5 for Twisted
 open, tun, mode 5 for TwistedConch
 open, x11, no body
-order, after NEWKEYS: EXT_INFO, 1023 entries announced
-order, after NEWKEYS: EXT_INFO, 1024 entries announced
-order, after NEWKEYS: EXT_INFO, a byte behind it
-order, after NEWKEYS: EXT_INFO, empty
-order, after NEWKEYS: EXT_INFO, short of an entry
-order, after NEWKEYS: KEXINIT
-order, after NEWKEYS: KEXINIT, empty
-order, after NEWKEYS: NEWKEYS
-order, after NEWKEYS: NEWKEYS, a byte behind it
-order, after a refusal: KEXINIT
-order, after a refusal: KEXINIT, empty
-order, after a refusal: NEWKEYS
-order, after a refusal: NEWKEYS, a byte behind it
-order, after a refusal: type 63
 order, after the login: CHANNEL_FAILURE
 order, after the login: CHANNEL_FAILURE, a byte behind it
 order, after the login: CHANNEL_SUCCESS
 order, after the login: CHANNEL_SUCCESS, empty
-order, after the login: NEWKEYS
-order, after the login: NEWKEYS, a byte behind it
 order, after the login: REQUEST_FAILURE, a body
-order, before a request: KEXINIT
-order, before a request: KEXINIT, empty
 order, in a re-key after KEXINIT: CHANNEL_FAILURE
 order, in a re-key after KEXINIT: CHANNEL_FAILURE, a byte behind it
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS, empty
-order, in a re-key after KEXINIT: NEWKEYS
-order, in a re-key after KEXINIT: NEWKEYS, a byte behind it
 order, in a re-key after KEXINIT: REQUEST_FAILURE, a body
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
-order, loose, after KEXINIT: DEBUG
-order, loose, after KEXINIT: DEBUG, a byte behind it
-order, loose, after KEXINIT: DEBUG, zero inside
-order, loose, after KEXINIT: EXT_INFO
-order, loose, after KEXINIT: EXT_INFO, 1023 entries announced
-order, loose, after KEXINIT: EXT_INFO, 1024 entries announced
-order, loose, after KEXINIT: EXT_INFO, a byte behind it
-order, loose, after KEXINIT: EXT_INFO, empty
-order, loose, after KEXINIT: EXT_INFO, short of an entry
-order, loose, after KEXINIT: IGNORE
-order, loose, after KEXINIT: IGNORE, empty
-order, loose, after KEXINIT: KEXINIT
-order, loose, after KEXINIT: KEXINIT, empty
-order, loose, after KEXINIT: KEX_ECDH_INIT
-order, loose, after KEXINIT: NEWKEYS
-order, loose, after KEXINIT: NEWKEYS, a byte behind it
-order, loose, after KEXINIT: PING
-order, loose, after KEXINIT: PING, a byte behind it
-order, loose, after KEXINIT: PONG
-order, loose, after KEXINIT: SERVICE_ACCEPT
-order, loose, after KEXINIT: SERVICE_REQUEST
-order, loose, after KEXINIT: SERVICE_REQUEST, a byte behind it
-order, loose, after KEXINIT: SERVICE_REQUEST, another
-order, loose, after KEXINIT: SERVICE_REQUEST, empty
-order, loose, after KEXINIT: UNIMPLEMENTED
-order, loose, after KEXINIT: UNIMPLEMENTED, a byte behind it
-order, loose, after KEXINIT: type 19
-order, loose, after KEXINIT: type 22
-order, loose, after KEXINIT: type 31
-order, loose, after KEXINIT: type 34
-order, loose, after KEXINIT: type 49
-order, loose, after KEXINIT: type 8
-order, loose, before KEXINIT: DEBUG
-order, loose, before KEXINIT: DEBUG, a byte behind it
-order, loose, before KEXINIT: DEBUG, zero inside
-order, loose, before KEXINIT: EXT_INFO
-order, loose, before KEXINIT: EXT_INFO, 1023 entries announced
-order, loose, before KEXINIT: EXT_INFO, 1024 entries announced
-order, loose, before KEXINIT: EXT_INFO, a byte behind it
-order, loose, before KEXINIT: EXT_INFO, empty
-order, loose, before KEXINIT: EXT_INFO, short of an entry
-order, loose, before KEXINIT: IGNORE
-order, loose, before KEXINIT: IGNORE, empty
-order, loose, before KEXINIT: KEX_ECDH_INIT
-order, loose, before KEXINIT: KEX_ECDH_INIT, empty
-order, loose, before KEXINIT: NEWKEYS
-order, loose, before KEXINIT: NEWKEYS, a byte behind it
-order, loose, before KEXINIT: PING
-order, loose, before KEXINIT: PING, a byte behind it
-order, loose, before KEXINIT: PONG
-order, loose, before KEXINIT: SERVICE_ACCEPT
-order, loose, before KEXINIT: SERVICE_REQUEST
-order, loose, before KEXINIT: SERVICE_REQUEST, a byte behind it
-order, loose, before KEXINIT: SERVICE_REQUEST, another
-order, loose, before KEXINIT: SERVICE_REQUEST, empty
-order, loose, before KEXINIT: UNIMPLEMENTED
-order, loose, before KEXINIT: UNIMPLEMENTED, a byte behind it
-order, loose, before KEXINIT: type 19
-order, loose, before KEXINIT: type 22
-order, loose, before KEXINIT: type 31
-order, loose, before KEXINIT: type 34
-order, loose, before KEXINIT: type 49
-order, loose, before KEXINIT: type 8
-order, loose, before NEWKEYS: CHANNEL_DATA
-order, loose, before NEWKEYS: CHANNEL_FAILURE
-order, loose, before NEWKEYS: CHANNEL_FAILURE, a byte behind it
-order, loose, before NEWKEYS: CHANNEL_OPEN
-order, loose, before NEWKEYS: CHANNEL_OPEN_CONFIRMATION
-order, loose, before NEWKEYS: CHANNEL_OPEN_FAILURE
-order, loose, before NEWKEYS: CHANNEL_SUCCESS
-order, loose, before NEWKEYS: CHANNEL_SUCCESS, empty
-order, loose, before NEWKEYS: CHANNEL_WINDOW_ADJUST
-order, loose, before NEWKEYS: DEBUG
-order, loose, before NEWKEYS: DEBUG, a byte behind it
-order, loose, before NEWKEYS: DEBUG, empty
-order, loose, before NEWKEYS: DEBUG, no language
-order, loose, before NEWKEYS: DEBUG, zero inside
-order, loose, before NEWKEYS: DISCONNECT
-order, loose, before NEWKEYS: DISCONNECT, empty
-order, loose, before NEWKEYS: EXT_INFO
-order, loose, before NEWKEYS: EXT_INFO, 1023 entries announced
-order, loose, before NEWKEYS: EXT_INFO, 1024 entries announced
-order, loose, before NEWKEYS: EXT_INFO, a byte behind it
-order, loose, before NEWKEYS: EXT_INFO, empty
-order, loose, before NEWKEYS: EXT_INFO, short of an entry
-order, loose, before NEWKEYS: GLOBAL_REQUEST
-order, loose, before NEWKEYS: IGNORE
-order, loose, before NEWKEYS: IGNORE, empty
-order, loose, before NEWKEYS: KEXINIT
-order, loose, before NEWKEYS: KEXINIT, empty
-order, loose, before NEWKEYS: KEX_ECDH_INIT
-order, loose, before NEWKEYS: KEX_ECDH_INIT, empty
-order, loose, before NEWKEYS: NEWKEYS
-order, loose, before NEWKEYS: NEWKEYS, a byte behind it
-order, loose, before NEWKEYS: PING
-order, loose, before NEWKEYS: PING, a byte behind it
-order, loose, before NEWKEYS: PING, empty
-order, loose, before NEWKEYS: PONG
-order, loose, before NEWKEYS: PONG, empty
-order, loose, before NEWKEYS: REQUEST_FAILURE
-order, loose, before NEWKEYS: REQUEST_FAILURE, a body
-order, loose, before NEWKEYS: REQUEST_SUCCESS
-order, loose, before NEWKEYS: REQUEST_SUCCESS, a body
-order, loose, before NEWKEYS: SERVICE_ACCEPT
-order, loose, before NEWKEYS: SERVICE_REQUEST
-order, loose, before NEWKEYS: SERVICE_REQUEST, a byte behind it
-order, loose, before NEWKEYS: SERVICE_REQUEST, another
-order, loose, before NEWKEYS: SERVICE_REQUEST, empty
-order, loose, before NEWKEYS: UNIMPLEMENTED
-order, loose, before NEWKEYS: UNIMPLEMENTED, a byte behind it
-order, loose, before NEWKEYS: UNIMPLEMENTED, empty
-order, loose, before NEWKEYS: USERAUTH_REQUEST, empty
-order, loose, before NEWKEYS: type 0
-order, loose, before NEWKEYS: type 101
-order, loose, before NEWKEYS: type 19
-order, loose, before NEWKEYS: type 191
-order, loose, before NEWKEYS: type 194
-order, loose, before NEWKEYS: type 22
-order, loose, before NEWKEYS: type 255
-order, loose, before NEWKEYS: type 31
-order, loose, before NEWKEYS: type 34
-order, loose, before NEWKEYS: type 49
-order, loose, before NEWKEYS: type 51
-order, loose, before NEWKEYS: type 52
-order, loose, before NEWKEYS: type 53
-order, loose, before NEWKEYS: type 60
-order, loose, before NEWKEYS: type 61
-order, loose, before NEWKEYS: type 63
-order, loose, before NEWKEYS: type 64
-order, loose, before NEWKEYS: type 65
-order, loose, before NEWKEYS: type 66
-order, loose, before NEWKEYS: type 79
-order, loose, before NEWKEYS: type 8
-order, strict, after KEXINIT: KEX_ECDH_INIT
-order, strict, before NEWKEYS: CHANNEL_DATA
-order, strict, before NEWKEYS: CHANNEL_FAILURE
-order, strict, before NEWKEYS: CHANNEL_FAILURE, a byte behind it
-order, strict, before NEWKEYS: CHANNEL_OPEN
-order, strict, before NEWKEYS: CHANNEL_OPEN_CONFIRMATION
-order, strict, before NEWKEYS: CHANNEL_OPEN_FAILURE
-order, strict, before NEWKEYS: CHANNEL_SUCCESS
-order, strict, before NEWKEYS: CHANNEL_SUCCESS, empty
-order, strict, before NEWKEYS: CHANNEL_WINDOW_ADJUST
-order, strict, before NEWKEYS: DEBUG
-order, strict, before NEWKEYS: DEBUG, a byte behind it
-order, strict, before NEWKEYS: DEBUG, empty
-order, strict, before NEWKEYS: DEBUG, no language
-order, strict, before NEWKEYS: DEBUG, zero inside
-order, strict, before NEWKEYS: DISCONNECT
-order, strict, before NEWKEYS: DISCONNECT, empty
-order, strict, before NEWKEYS: EXT_INFO
-order, strict, before NEWKEYS: EXT_INFO, 1023 entries announced
-order, strict, before NEWKEYS: EXT_INFO, 1024 entries announced
-order, strict, before NEWKEYS: EXT_INFO, a byte behind it
-order, strict, before NEWKEYS: EXT_INFO, empty
-order, strict, before NEWKEYS: EXT_INFO, short of an entry
-order, strict, before NEWKEYS: GLOBAL_REQUEST
-order, strict, before NEWKEYS: IGNORE
-order, strict, before NEWKEYS: IGNORE, empty
-order, strict, before NEWKEYS: KEXINIT
-order, strict, before NEWKEYS: KEXINIT, empty
-order, strict, before NEWKEYS: KEX_ECDH_INIT
-order, strict, before NEWKEYS: KEX_ECDH_INIT, empty
-order, strict, before NEWKEYS: NEWKEYS
-order, strict, before NEWKEYS: NEWKEYS, a byte behind it
-order, strict, before NEWKEYS: PING
-order, strict, before NEWKEYS: PING, a byte behind it
-order, strict, before NEWKEYS: PING, empty
-order, strict, before NEWKEYS: PONG
-order, strict, before NEWKEYS: PONG, empty
-order, strict, before NEWKEYS: REQUEST_FAILURE
-order, strict, before NEWKEYS: REQUEST_FAILURE, a body
-order, strict, before NEWKEYS: REQUEST_SUCCESS
-order, strict, before NEWKEYS: REQUEST_SUCCESS, a body
-order, strict, before NEWKEYS: SERVICE_ACCEPT
-order, strict, before NEWKEYS: SERVICE_REQUEST
-order, strict, before NEWKEYS: SERVICE_REQUEST, a byte behind it
-order, strict, before NEWKEYS: SERVICE_REQUEST, another
-order, strict, before NEWKEYS: SERVICE_REQUEST, empty
-order, strict, before NEWKEYS: UNIMPLEMENTED
-order, strict, before NEWKEYS: UNIMPLEMENTED, a byte behind it
-order, strict, before NEWKEYS: UNIMPLEMENTED, empty
-order, strict, before NEWKEYS: USERAUTH_REQUEST, empty
-order, strict, before NEWKEYS: type 0
-order, strict, before NEWKEYS: type 101
-order, strict, before NEWKEYS: type 19
-order, strict, before NEWKEYS: type 191
-order, strict, before NEWKEYS: type 194
-order, strict, before NEWKEYS: type 22
-order, strict, before NEWKEYS: type 255
-order, strict, before NEWKEYS: type 31
-order, strict, before NEWKEYS: type 34
-order, strict, before NEWKEYS: type 49
-order, strict, before NEWKEYS: type 51
-order, strict, before NEWKEYS: type 52
-order, strict, before NEWKEYS: type 53
-order, strict, before NEWKEYS: type 60
-order, strict, before NEWKEYS: type 61
-order, strict, before NEWKEYS: type 63
-order, strict, before NEWKEYS: type 64
-order, strict, before NEWKEYS: type 65
-order, strict, before NEWKEYS: type 66
-order, strict, before NEWKEYS: type 79
-order, strict, before NEWKEYS: type 8
 prove RSA, SHA-256 named
 prove RSA, a certificate with SHA-256 named
 prove RSA, neither hash named
@@ -418,9 +129,6 @@ prove rsa-sha2-512, a byte behind the key
 prove rsa-sha2-512, four times
 prove ssh-ed25519, a byte behind the key
 prove ssh-ed25519, four times
-publickey-hostbound-v00@openssh.com, flag only
-publickey-hostbound-v00@openssh.com, no algorithm
-publickey-hostbound-v00@openssh.com, no body
 re-key, to zlib
 request, auth-agent-req, a byte behind it, after a program
 request, auth-agent-req, a byte behind it, to a program
@@ -464,18 +172,11 @@ request, exec, zero at the end, before a program
 request, exec, zero inside, after a program
 request, exec, zero inside, before a program
 request, exit-status, after a program
-request, keyboard-interactive, a byte behind it
-request, keyboard-interactive, no body
-request, keyboard-interactive, not UTF-8
-request, method zero at the end
-request, method zero inside
 request, name zero at the end, after a program
 request, name zero at the end, before a program
 request, name zero at the end, to a program
 request, name zero inside, after a program
 request, no want_reply, after a program
-request, password zero at the end
-request, password zero inside
 request, pty-req, a byte behind it, after a program
 request, pty-req, a byte behind it, to a program
 request, pty-req, empty, after a program
@@ -492,7 +193,6 @@ request, pty-req, zero at the end, to a program
 request, pty-req, zero inside, after a program
 request, pty-req, zero inside, before a program
 request, pty-req, zero inside, to a program
-request, service zero at the end
 request, shell, a byte behind it, after a program
 request, shell, a byte behind it, to a program
 request, signal, a byte behind it, after a program
@@ -524,17 +224,6 @@ request, subsystem, unknown, after a program
 request, subsystem, zero inside, after a program
 request, subsystem, zero inside, before a program
 request, unknown, after a program
-request, user empty
-request, user long
-request, user not UTF-8
-request, user of a role only
-request, user unknown
-request, user with a role
-request, user with a role and a style
-request, user with a style
-request, user with a style and a role
-request, user zero at the end
-request, user zero inside
 request, window-change, a byte behind it, after a program
 request, window-change, after a program
 request, window-change, before a program
@@ -550,17 +239,3 @@ request, x11-req, not UTF-8, to a program
 request, x11-req, zero inside, after a program
 request, x11-req, zero inside, before a program
 request, x11-req, zero inside, to a program
-requests, a style later
-requests, another role
-requests, another service
-requests, another service first
-requests, another style
-requests, another user
-requests, long names
-requests, names not UTF-8
-requests, none again with a byte behind it
-service, long
-service, not UTF-8
-service, zero at the end
-service, zero inside
-strict, the client's NEWKEYS comes late

@@ -248,6 +248,7 @@ mod tests {
             client_ephemeral: Vec::new(),
             server_ephemeral: Vec::new(),
             gex: None,
+            server_host_key: Default::default(),
         };
         client
             .client_dh(&mut exchange.client_ephemeral, &mut init)

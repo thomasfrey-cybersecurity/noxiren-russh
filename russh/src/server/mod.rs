@@ -63,6 +63,7 @@ pub(crate) use self::session::tests::authenticated_session;
 pub use self::session::*;
 mod dispatch;
 mod encrypted;
+mod ext_info;
 #[cfg(test)]
 mod openssh_tests;
 #[cfg(all(
@@ -310,8 +311,15 @@ pub enum AuthRejection {
     /// anything but [`Auth::Accept`], a partial success included.
     Handler,
     /// A method russh does not implement, such as `hostbased`,
-    /// `gssapi-with-mic`, `gssapi-keyex` or an unknown name.
+    /// `gssapi-with-mic`, `gssapi-keyex` or an unknown name. With
+    /// [`Config::openssh_connection`] also one that is not in
+    /// [`Config::methods`], whose request sshd does not read any further,
+    /// and `none` after the first time.
     Method,
+    /// With [`Config::openssh_connection`], a request for another service
+    /// than `ssh-connection`. As in sshd it is checked as any other and
+    /// fails, whatever the handler answers.
+    Service,
     /// A `password` request that asks to change the password (RFC 4252,
     /// section 8).
     PasswordChange,
@@ -444,6 +452,22 @@ pub trait Handler: Sized {
     fn kex_init_received(
         &mut self,
         payload: &[u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Called for every authentication request before it is looked into,
+    /// with its names as the client sent them. What becomes of the request
+    /// is told by the methods below or by [`Handler::auth_rejected`]; with
+    /// [`Config::openssh_connection`] these get the user name that sshd
+    /// makes of it, without what follows a `/` (the role) or a `:` (the
+    /// style).
+    #[allow(unused_variables)]
+    fn auth_request_received(
+        &mut self,
+        user: &[u8],
+        service: &[u8],
+        method: &[u8],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
@@ -1516,6 +1540,7 @@ where
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,
+        ext_info: Default::default(),
     };
 
     session.begin_rekey()?;
@@ -1563,7 +1588,7 @@ pub(crate) async fn reply<H: Handler + Send>(
     pkt: &mut IncomingSshPacket,
 ) -> Result<(), H::Error> {
     session.common.received_seqn = pkt.seqn.0.wrapping_sub(1); // incremented after read()
-    if session.common.config.openssh_connection && !session.dispatch(pkt)? {
+    if session.common.config.openssh_connection && !session.dispatch(handler, pkt).await? {
         return Ok(());
     }
     if let Some(message_type) = pkt.buffer.first() {
@@ -1668,7 +1693,7 @@ pub(crate) async fn reply<H: Handler + Send>(
                     session.kex = SessionKexState::InProgress(kex);
                 }
                 KexProgress::Refused(text) => {
-                    map_err!(session.refuse(text))?;
+                    session.refuse_connection(handler, text).await?;
                 }
                 KexProgress::Done { newkeys, .. } => {
                     debug!("kex impl has completed");

@@ -12,8 +12,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
-use crate::helpers::NameList;
-use crate::kex::{EXTENSION_SUPPORT_AS_CLIENT, KexCause, SessionKexState};
+use crate::kex::{KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
 
 /// A connected server session. This type is unique to a client.
@@ -41,6 +40,7 @@ pub struct Session {
     pub(crate) reserved_channels: std::collections::BTreeSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
+    pub(super) ext_info: super::ext_info::ExtInfo,
 }
 
 /// How long a disconnect asked for through a [`Handle`] waits for what was
@@ -2008,35 +2008,17 @@ impl Session {
     pub(crate) fn keys_sent(&mut self, newkeys: &NewKeys) -> Result<(), Error> {
         self.common.keys_sent(&newkeys.names, Role::Server);
         if self.common.encrypted.is_none() {
-            return self.maybe_send_ext_info(&newkeys.exchange);
+            return self.ext_info.keys_sent(
+                &self.common.config,
+                &newkeys.exchange.client_kex_init,
+                &mut self.common.packet_writer,
+            );
         }
         self.common.output_held = false;
         if let Some(enc) = self.common.encrypted.as_mut() {
             enc.flush_all_pending_with_writer(&mut self.common.packet_writer, false)?;
         }
         Ok(())
-    }
-
-    fn maybe_send_ext_info(&mut self, exchange: &Exchange) -> Result<(), Error> {
-        // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
-        // As OpenSSH reads it, up to the first empty name.
-        let mut input = exchange.client_kex_init.get(17..).unwrap_or_default();
-        if !crate::parsing::PeerNames::read(&mut input)
-            .is_ok_and(|kex_list| kex_list.contains(EXTENSION_SUPPORT_AS_CLIENT.as_ref()))
-        {
-            debug!("RFC 8308 Extension Negotiation not supported by client");
-            return Ok(());
-        }
-
-        let algorithms = self.common.config.preferred.key.iter();
-        let algorithms = NameList(algorithms.map(|x| x.to_string()).collect());
-        self.common.packet_writer.write_packet(|w| {
-            msg::EXT_INFO.encode(w)?;
-            1u32.encode(w)?;
-            "server-sig-algs".encode(w)?;
-            algorithms.encode(w)?;
-            Ok(())
-        })
     }
 
     /// How much non-kex traffic the peer may send before it sees our KEXINIT:
@@ -2231,6 +2213,7 @@ pub(crate) mod tests {
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
+            ext_info: Default::default(),
         }
     }
 

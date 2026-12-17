@@ -8,17 +8,31 @@ use ssh_encoding::{Decode, Decoder, Encode};
 use super::*;
 use crate::session::EncryptedState;
 
+/// RFC 4462, section 3.4.
+const USERAUTH_GSSAPI_EXCHANGE_COMPLETE: u8 = 63;
+
 impl Session {
     /// Takes a message as sshd does. Returns whether it is one to go on
     /// with; an error is an end without a message, sshd's `fatal`.
-    pub(super) fn dispatch(&mut self, pkt: &IncomingSshPacket) -> Result<bool, Error> {
+    pub(super) async fn dispatch<H: Handler + Send>(
+        &mut self,
+        handler: &mut H,
+        pkt: &mut IncomingSshPacket,
+    ) -> Result<bool, H::Error> {
         let (&message, body) = pkt.buffer.split_first().ok_or(Error::Inconsistent)?;
         if message == 0 {
-            self.refuse("Invalid ssh2 packet type: 0")?;
-            return Ok(false);
+            let text = "Invalid ssh2 packet type: 0";
+            return self.refuse_connection(handler, text).await.map(|()| false);
         }
         // In a key exchange only the message it waits for goes on.
         let first = self.common.encrypted.is_none();
+        let authenticated = self.common.encrypted.as_ref().is_some_and(|enc| {
+            !matches!(
+                enc.state,
+                EncryptedState::WaitingAuthServiceRequest { .. }
+                    | EncryptedState::WaitingAuthRequest(_)
+            )
+        });
         let (expected, strict) = match &self.kex {
             SessionKexState::InProgress(kex) => (Some(kex.expects()), first && kex.strict_kex()),
             _ => (None, false),
@@ -29,6 +43,13 @@ impl Session {
             return Ok(false);
         }
         if message >= msg::USERAUTH_REQUEST {
+            // Its place in the table is empty after the first request.
+            if message == USERAUTH_GSSAPI_EXCHANGE_COMPLETE
+                && !authenticated
+                && self.common.auth_attempts > 0
+            {
+                return Err(Error::Inconsistent.into());
+            }
             return Ok(true);
         }
         if let SessionKexState::InProgress(kex) = &mut self.kex
@@ -41,16 +62,39 @@ impl Session {
         }
         if strict {
             let seqn = self.common.received_seqn;
-            self.refuse(&format!(
+            let text = format!(
                 "strict KEX violation: unexpected packet type {message} (seqnr {seqn})"
-            ))?;
-            return Ok(false);
+            );
+            return self.refuse_connection(handler, text).await.map(|()| false);
         }
-        if expected.is_some() {
+        if message == msg::NEWKEYS && self.common.strict_kex {
+            // Whatever becomes of it, the client's numbers start anew.
+            pkt.seqn = Wrapping(0);
+        }
+        // Before the login the table has the messages of the authentication
+        // only.
+        let known = expected.is_none()
+            && match message {
+                msg::EXT_INFO if !authenticated => {
+                    if self.ext_info.received(body)? {
+                        return Ok(false);
+                    }
+                    false
+                }
+                msg::SERVICE_REQUEST => true,
+                // The non-standard `none` key exchange is over before the
+                // client's NEWKEYS arrives.
+                msg::NEWKEYS => self
+                    .common
+                    .encrypted
+                    .as_ref()
+                    .is_some_and(|enc| enc.kex.skip_exchange()),
+                _ => authenticated,
+            };
+        if !known {
             self.common.unimplemented()?;
-            return Ok(false);
         }
-        Ok(true)
+        Ok(known)
     }
 
     /// Whether the message is one of the packet layer, which is then done
@@ -91,8 +135,20 @@ impl Session {
         Ok(true)
     }
 
-    /// Ends the connection, and tells the client why in sshd's words.
-    pub(super) fn refuse(&mut self, text: &str) -> Result<(), Error> {
-        self.common.disconnect(Disconnect::ProtocolError, text, "")
+    /// Ends the connection as OpenSSH's `ssh_packet_disconnect` does, which
+    /// cuts the text.
+    pub(super) async fn refuse_connection<H: Handler + Send>(
+        &mut self,
+        handler: &mut H,
+        text: impl AsRef<[u8]>,
+    ) -> Result<(), H::Error> {
+        let text = text.as_ref();
+        let text = text.get(..1023).unwrap_or(text).to_vec();
+        if self.common.config.openssh_connection {
+            let shown = String::from_utf8_lossy(&text);
+            handler.protocol_error(&shown, self).await?;
+        }
+        self.common.disconnect(Disconnect::ProtocolError, &text, "")?;
+        Ok(())
     }
 }

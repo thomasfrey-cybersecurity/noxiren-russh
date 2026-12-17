@@ -178,6 +178,7 @@ struct Account {
     terminals: Vec<ChannelId>,
     programs: HashMap<ChannelId, Running>,
     sessions: Arc<Mutex<Vec<ChannelId>>>,
+    key_found: bool,
 }
 
 impl Account {
@@ -256,7 +257,22 @@ impl Handler for Account {
         user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(Self::accepts(user, offer.public_key))
+        let answer = Self::accepts(user, offer.public_key);
+        self.key_found |= answer == Auth::Accept;
+        Ok(answer)
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        // What sshd tells about the line it found in authorized_keys.
+        if self.key_found {
+            session.debug(
+                false,
+                "/home/probe/.ssh/authorized_keys:1: key options: agent-forwarding \
+                 port-forwarding pty user-rc x11-forwarding",
+                "",
+            )?;
+        }
+        Ok(())
     }
 
     async fn auth_publickey(

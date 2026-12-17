@@ -23,7 +23,7 @@ use log::{debug, error, trace, warn};
 use msg;
 use signature::Verifier;
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
-use ssh_key::{Algorithm, HashAlg, PublicKey, Signature};
+use ssh_key::{Algorithm, HashAlg, Signature};
 use tokio::time::Instant;
 
 use super::*;
@@ -31,7 +31,9 @@ use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
 use crate::keys::PrivateKeyWithHashAlg;
 use crate::keys::key::parse_public_key;
 use crate::map_err;
-use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
+use crate::parsing::{
+    ChannelOpenConfirmation, ChannelType, OpenChannelMessage, c_string, ensure_end,
+};
 use crate::session::InputUse;
 use super::session::extended_data_after_eof;
 
@@ -47,11 +49,22 @@ enum Screened {
 /// The string `r` reads next, as a part of `packet`, whose tail `r` reads.
 /// What a client sends before it is authenticated is held for as long as a
 /// refusal is delayed, so it is not copied.
-fn read_string<'a>(packet: &'a [u8], r: &mut Decoder<&[u8]>) -> Result<&'a [u8], crate::Error> {
+pub(super) fn read_string<'a>(packet: &'a [u8], r: &mut Decoder<&[u8]>) -> Result<&'a [u8], crate::Error> {
     let len = r.drain_prefixed()?;
     let end = packet.len().checked_sub(r.remaining_len());
     end.and_then(|end| packet.get(end.checked_sub(len)?..end))
         .ok_or(crate::Error::Inconsistent)
+}
+
+/// A string a person or a program is to read. OpenSSH reads it as a C string
+/// ([`c_string`]), the library by default as any bytes.
+fn read_text<'a>(
+    packet: &'a [u8],
+    r: &mut Decoder<&[u8]>,
+    as_openssh: bool,
+) -> Result<&'a [u8], crate::Error> {
+    let text = read_string(packet, r)?;
+    if as_openssh { c_string(text) } else { Ok(text) }
 }
 
 /// Split a big-endian `u32` off `body`.
@@ -186,6 +199,20 @@ impl Session {
         self.process_packet(handler, &pkt.buffer).await
     }
 
+    /// The success is staged.
+    async fn authenticated<H: Handler + Send>(&mut self, handler: &mut H) -> Result<(), H::Error> {
+        if let Some(ref mut enc) = self.common.encrypted
+            && enc.client_compression.is_deferred()
+        {
+            enc.client_compression.init_decompress(&mut enc.decompress);
+        }
+        if self.common.config.openssh_connection {
+            // sshd announces its host keys before it does anything else.
+            self.flush()?;
+        }
+        handler.auth_succeeded(self).await
+    }
+
     pub(crate) async fn process_packet<H: Handler + Send>(
         &mut self,
         handler: &mut H,
@@ -228,48 +255,31 @@ impl Session {
 
         // If we've successfully read a packet.
         match (&mut enc.state, buf.split_first()) {
+            // OpenSSH's sshd accepts `ssh-userauth` again until authentication
+            // succeeds; the authentication goes on.
             (
-                EncryptedState::WaitingAuthServiceRequest { accepted, .. },
+                state @ (EncryptedState::WaitingAuthServiceRequest { .. }
+                | EncryptedState::WaitingAuthRequest(_)),
                 Some((&msg::SERVICE_REQUEST, r)),
             ) => {
+                self.ext_info.service_requested();
                 let mut r = map_err!(Decoder::new(r))?;
-                let request = map_err!(String::decode(&mut r))?;
+                let service =
+                    read_text(buf, &mut r, self.common.config.openssh_connection)?;
                 map_err!(ensure_end(&r))?;
-                debug!("request: {request:?}");
-                if request == "ssh-userauth" {
-                    let auth_request = server_accept_service(
-                        self.common.config.as_ref().methods.clone(),
-                        self.common.config.max_auth_attempts,
-                        &mut enc.write,
-                    )?;
-                    *accepted = true;
-                    enc.state = EncryptedState::WaitingAuthRequest(auth_request);
-                } else {
-                    self.common.disconnect(
-                        Disconnect::ProtocolError,
-                        &format!("bad service request {request}"),
-                        "",
-                    )?;
+                if service != b"ssh-userauth" {
+                    let text = [b"bad service request ", service].concat();
+                    return self.refuse_connection(handler, text).await;
                 }
-                Ok(())
-            }
-            (EncryptedState::WaitingAuthRequest(_), Some((&msg::SERVICE_REQUEST, r))) => {
-                // As OpenSSH's sshd, which accepts `ssh-userauth` again until
-                // authentication succeeds; the authentication goes on.
-                let mut r = map_err!(Decoder::new(r))?;
-                let request = map_err!(String::decode(&mut r))?;
-                map_err!(ensure_end(&r))?;
-                if request == "ssh-userauth" {
-                    push_packet!(enc.write, {
-                        enc.write.push(msg::SERVICE_ACCEPT);
-                        map_err!(request.encode(&mut enc.write))?;
-                    });
-                } else {
-                    self.common.disconnect(
-                        Disconnect::ProtocolError,
-                        &format!("bad service request {request}"),
-                        "",
-                    )?;
+                push_packet!(enc.write, {
+                    enc.write.push(msg::SERVICE_ACCEPT);
+                    map_err!(service.encode(&mut enc.write))?;
+                });
+                if matches!(state, EncryptedState::WaitingAuthServiceRequest { .. }) {
+                    *state = EncryptedState::WaitingAuthRequest(AuthRequest::server(
+                        self.common.config.methods.clone(),
+                        self.common.config.max_auth_attempts,
+                    ));
                 }
                 Ok(())
             }
@@ -282,7 +292,7 @@ impl Session {
             {
                 Ok(())
             }
-            (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, r))) => {
+            (EncryptedState::WaitingAuthRequest(auth), Some((&msg::USERAUTH_REQUEST, r))) => {
                 // sshd's limit on the requests of a connection, whatever
                 // the answers to them were.
                 if self.common.auth_attempts >= MAX_AUTH_REQUESTS {
@@ -291,13 +301,61 @@ impl Session {
                     return Ok(());
                 }
                 let mut r = map_err!(Decoder::new(r))?;
+                let mut name = || read_string(buf, &mut r);
+                let [user, service, method] = [name()?, name()?, name()?];
+                debug!(
+                    "name: {:?} {:?} {:?}",
+                    String::from_utf8_lossy(user),
+                    String::from_utf8_lossy(service),
+                    String::from_utf8_lossy(method)
+                );
+                handler.auth_request_received(user, service, method).await?;
+                let config = &self.common.config;
+                let names = if config.openssh_connection {
+                    let names = RequestNames::as_openssh([user, service, method])?;
+                    if let Some((user, service)) = auth.principal.as_ref().map(|p| p.names())
+                        && (user, service) != (names.user, names.service)
+                    {
+                        let text = [
+                            b"Change of username or service not allowed: (",
+                            user,
+                            b",",
+                            service,
+                            b") -> (",
+                            names.user,
+                            b",",
+                            names.service,
+                            b")",
+                        ]
+                        .concat();
+                        return self.refuse_connection(handler, text).await;
+                    }
+                    names
+                } else {
+                    RequestNames { user, style: None, service, method }
+                };
+
+                // OpenSSH's sshd sends the banner on the first auth request.
+                // Some clients ignore a banner sent earlier
+                if !std::mem::replace(&mut auth.banner_sent, true) {
+                    if let Some(banner) = handler.authentication_banner().await? {
+                        push_packet!(enc.write, {
+                            enc.write.push(msg::USERAUTH_BANNER);
+                            map_err!(banner.encode(&mut enc.write))?;
+                            map_err!("".encode(&mut enc.write))?;
+                        });
+                    }
+                    self.ext_info.authentication_begins(&mut enc.write)?;
+                }
                 enc.server_read_auth_request(
                     rejection_wait_until,
                     initial_none_rejection_wait_until,
                     handler,
                     buf,
+                    names,
                     &mut r,
                     &mut self.common.auth_user,
+                    config,
                 )
                 .await?;
                 self.common.auth_attempts = self.common.auth_attempts.saturating_add(1);
@@ -307,10 +365,7 @@ impl Session {
                     return Ok(());
                 }
                 if let EncryptedState::InitCompression = enc.state {
-                    if enc.client_compression.is_deferred() {
-                        enc.client_compression.init_decompress(&mut enc.decompress);
-                    }
-                    handler.auth_succeeded(self).await?;
+                    self.authenticated(handler).await?;
                 }
                 Ok(())
             }
@@ -342,10 +397,7 @@ impl Session {
                 }
                 if resp {
                     enc.state = EncryptedState::InitCompression;
-                    if enc.client_compression.is_deferred() {
-                        enc.client_compression.init_decompress(&mut enc.decompress);
-                    }
-                    handler.auth_succeeded(self).await
+                    self.authenticated(handler).await
                 } else {
                     Ok(())
                 }
@@ -406,7 +458,7 @@ mod tests {
     use crate::compression::{Compression, Decompress};
     use crate::helpers::sign_with_hash_alg;
     use crate::kex::{KEXES, NONE as KEX_NONE, SessionKexState};
-    use crate::keys::PrivateKeyWithHashAlg;
+    use crate::keys::{PrivateKeyWithHashAlg, PublicKey};
     use crate::tests::raw_no_crypto::{
         MSG_SERVICE_REQUEST, MSG_USERAUTH_FAILURE, MSG_USERAUTH_REQUEST, RawSession,
         assert_rejected, capture_panics, channel_request_payload, encode_string, pty_req_payload,
@@ -592,6 +644,113 @@ mod tests {
                 (b"root".to_vec(), b"secret".to_vec()),
             ]
         );
+    }
+
+    /// With `openssh_connection` the handler checks the name sshd makes of
+    /// the user name and still learns the one that came, a request for
+    /// another service fails whatever it answers, and one for another user
+    /// ends the connection.
+    #[tokio::test]
+    async fn the_handler_learns_the_names_as_they_came() {
+        #[derive(Default)]
+        struct Names {
+            received: Vec<[Vec<u8>; 3]>,
+            checked: Vec<Vec<u8>>,
+            rejected: Vec<AuthRejection>,
+            errors: Vec<String>,
+        }
+
+        impl Handler for Names {
+            type Error = Error;
+
+            async fn auth_request_received(
+                &mut self,
+                user: &[u8],
+                service: &[u8],
+                method: &[u8],
+            ) -> Result<(), Error> {
+                self.received
+                    .push([user.to_vec(), service.to_vec(), method.to_vec()]);
+                Ok(())
+            }
+
+            async fn auth_password_bytes(
+                &mut self,
+                user: &[u8],
+                _password: &[u8],
+            ) -> Result<Auth, Error> {
+                self.checked.push(user.to_vec());
+                Ok(Auth::reject())
+            }
+
+            async fn auth_rejected(
+                &mut self,
+                _user: &[u8],
+                _method: &[u8],
+                reason: AuthRejection,
+            ) -> Result<AuthRejectionReply, Error> {
+                self.rejected.push(reason);
+                Ok(AuthRejectionReply::default())
+            }
+
+            async fn protocol_error(&mut self, text: &str, _: &mut Session) -> Result<(), Error> {
+                self.errors.push(text.to_owned());
+                Ok(())
+            }
+        }
+
+        let other_service = {
+            let mut packet = vec![MSG_USERAUTH_REQUEST];
+            for name in [&b"root"[..], b"foo", b"password"] {
+                encode_string(&mut packet, name);
+            }
+            packet.push(0);
+            encode_string(&mut packet, b"x");
+            packet
+        };
+        for openssh in [false, true] {
+            let mut session = quick_auth_session();
+            Arc::get_mut(&mut session.common.config)
+                .unwrap()
+                .openssh_connection = openssh;
+            let mut handler = Names::default();
+            for user in [&b"root:style/role"[..], b"root/r:s", b"root"] {
+                session
+                    .process_packet(&mut handler, &password_packet(user, b"x", None))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(handler.received.len(), 3);
+            assert_eq!(handler.received[0][0], b"root:style/role");
+            assert_eq!(handler.received[0][1], b"ssh-connection");
+            assert_eq!(handler.received[0][2], b"password");
+            let names = match openssh {
+                true => [&b"root"[..], b"root", b"root"],
+                false => [&b"root:style/role"[..], b"root/r:s", b"root"],
+            };
+            assert_eq!(handler.checked, names);
+            assert_eq!(handler.rejected, [AuthRejection::Handler; 3]);
+
+            let result = session.process_packet(&mut handler, &other_service).await;
+            assert_eq!(handler.received[3][1], b"foo");
+            assert_eq!(result.is_ok(), openssh, "{result:?}");
+            let text = "Change of username or service not allowed: \
+                        (root,ssh-connection) -> (root,foo)";
+            assert_eq!(handler.errors, if openssh { vec![text] } else { vec![] });
+
+            // As the first request it is one that fails.
+            let mut session = quick_auth_session();
+            Arc::get_mut(&mut session.common.config)
+                .unwrap()
+                .openssh_connection = openssh;
+            let mut handler = Names::default();
+            let result = session.process_packet(&mut handler, &other_service).await;
+            assert_eq!(result.is_ok(), openssh, "{result:?}");
+            if openssh {
+                assert_eq!(handler.checked, [b"root"]);
+                assert_eq!(handler.rejected, [AuthRejection::Service]);
+            }
+        }
     }
 
     /// A session waiting for authentication requests that rejects at once.
@@ -2824,6 +2983,7 @@ mod tests {
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
+            ext_info: Default::default(),
         }
     }
 
@@ -2869,63 +3029,63 @@ fn exhausted(state: &EncryptedState) -> bool {
     matches!(state, EncryptedState::WaitingAuthRequest(a) if a.is_exhausted())
 }
 
-fn server_accept_service(
-    methods: MethodSet,
-    max_rejections: usize,
-    buffer: &mut Vec<u8>,
-) -> Result<AuthRequest, crate::Error> {
-    push_packet!(buffer, {
-        buffer.push(msg::SERVICE_ACCEPT);
-        "ssh-userauth".encode(buffer)?;
-    });
-
-    Ok(AuthRequest::server(methods, max_rejections))
+/// The names an authentication request begins with (RFC 4252, section 5).
+struct RequestNames<'a> {
+    user: &'a [u8],
+    style: Option<&'a [u8]>,
+    service: &'a [u8],
+    method: &'a [u8],
 }
+
+impl<'a> RequestNames<'a> {
+    /// As OpenSSH's sshd reads them in `input_userauth_request`: what follows
+    /// a `/` in the user name is a role, which Debian's sshd takes off, and
+    /// what follows a `:` a style.
+    fn as_openssh([user, service, method]: [&'a [u8]; 3]) -> Result<Self, Error> {
+        let cut = |name: &'a [u8], at: u8| match name.iter().position(|byte| *byte == at) {
+            Some(end) => (name.get(..end).unwrap_or(name), name.get(end + 1..)),
+            None => (name, None),
+        };
+        let (user, role) = cut(c_string(user)?, b'/');
+        let (user, style) = cut(user, b':');
+        Ok(Self {
+            user,
+            style: style.or_else(|| role.and_then(|role| cut(role, b':').1)),
+            service: c_string(service)?,
+            method: c_string(method)?,
+        })
+    }
+}
+
+/// The method a client uses with a server that names it in its EXT_INFO:
+/// `publickey`, with the host key signed too (OpenSSH's PROTOCOL, 3.1).
+const PUBLICKEY_HOSTBOUND: &[u8] = b"publickey-hostbound-v00@openssh.com";
 
 impl Encrypted {
     /// Returns false iff the request was rejected.
+    #[allow(clippy::too_many_arguments)]
     async fn server_read_auth_request<H: Handler + Send>(
         &mut self,
         mut until: Instant,
         initial_auth_until: Option<Instant>,
         handler: &mut H,
         original_packet: &[u8],
+        names: RequestNames<'_>,
         r: &mut Decoder<&[u8]>,
         auth_user: &mut String,
+        config: &Config,
     ) -> Result<(), H::Error> {
         // https://tools.ietf.org/html/rfc4252#section-5
-        // The user name is read as bytes: a client may send one that is not
-        // UTF-8, which is a failed attempt, not a reason to drop the
-        // connection. Only the "password" method passes it on as it came.
-        let user_bytes = read_string(original_packet, r)?;
-        let user = str::from_utf8(user_bytes).ok();
-        let service_name = read_string(original_packet, r)?;
-        // The method name is read as bytes as well: one that is not UTF-8 is
+        // The names are bytes: a user name that is not UTF-8 is a failed
+        // attempt, not a reason to drop the connection. Only the "password"
+        // method passes it on as it came. A method name that is not UTF-8 is
         // an unknown method.
-        let method = read_string(original_packet, r)?;
-        debug!(
-            "name: {:?} {:?} {:?}",
-            String::from_utf8_lossy(user_bytes),
-            String::from_utf8_lossy(service_name),
-            String::from_utf8_lossy(method)
-        );
+        let RequestNames { user: user_bytes, method, .. } = names;
+        let user = str::from_utf8(user_bytes).ok();
+        let as_openssh = config.openssh_connection;
+        let connection = names.service == b"ssh-connection";
 
-        // OpenSSH's sshd sends the banner on the first auth request. Some
-        // clients ignore a banner sent earlier
-        #[allow(clippy::collapsible_if)]
-        if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
-            if !std::mem::replace(&mut a.banner_sent, true) {
-                if let Some(banner) = handler.authentication_banner().await? {
-                    push_packet!(self.write, {
-                        self.write.push(msg::USERAUTH_BANNER);
-                        map_err!(banner.encode(&mut self.write))?;
-                        map_err!("".encode(&mut self.write))?;
-                    });
-                }
-            }
-        }
-
-        if service_name == b"ssh-connection" {
+        if connection || as_openssh {
             {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
@@ -2933,10 +3093,35 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                if auth_request.bind_or_reset_principal(user_bytes, "ssh-connection") {
+                if auth_request.bind_or_reset_principal(user_bytes, names.service) {
                     auth_user.clear();
                 }
                 auth_request.partial_success = false;
+
+                let enabled = |kind| config.methods.contains(&kind);
+                let refused = if !as_openssh {
+                    None
+                } else if match method {
+                    b"none" => std::mem::replace(&mut auth_request.none_used, true),
+                    b"password" => !enabled(MethodKind::Password),
+                    b"publickey" | PUBLICKEY_HOSTBOUND => !enabled(MethodKind::PublicKey),
+                    b"keyboard-interactive" => !enabled(MethodKind::KeyboardInteractive),
+                    _ => false,
+                } {
+                    Some(AuthRejection::Method)
+                } else if method == b"keyboard-interactive" && !connection {
+                    let _language = read_text(original_packet, r, true)?;
+                    let _submethods = read_text(original_packet, r, true)?;
+                    map_err!(ensure_end(r))?;
+                    Some(AuthRejection::Service)
+                } else {
+                    None
+                };
+                if let Some(reason) = refused {
+                    let rejected = Rejected::counted(user_bytes, method, reason);
+                    return reject_request(handler, until, &mut self.write, auth_request, rejected)
+                        .await;
+                }
             }
 
             if method == b"password" {
@@ -2948,9 +3133,9 @@ impl Encrypted {
                 };
                 auth_user.clear();
                 let change = map_err!(u8::decode(r))? != 0;
-                let password = read_string(original_packet, r)?;
+                let password = read_text(original_packet, r, as_openssh)?;
                 if change {
-                    let _new_password = read_string(original_packet, r)?;
+                    let _new_password = read_text(original_packet, r, as_openssh)?;
                 }
                 map_err!(ensure_end(r))?;
                 if change {
@@ -2962,6 +3147,10 @@ impl Encrypted {
                 }
                 let auth = handler.auth_password_bytes(user_bytes, password).await?;
                 if let Auth::Accept = auth {
+                    if !connection {
+                        // sshd fails over it, "authenticated invalid user".
+                        return Err(Error::Inconsistent.into());
+                    }
                     auth_user.push_str(&String::from_utf8_lossy(user_bytes));
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
@@ -2983,7 +3172,9 @@ impl Encrypted {
                     }
                     // The default `auth_password_bytes` rejects a user name
                     // or password that is not UTF-8.
-                    let reason = if user.is_none() {
+                    let reason = if !connection {
+                        AuthRejection::Service
+                    } else if user.is_none() {
                         AuthRejection::UserNotUtf8
                     } else if str::from_utf8(password).is_err() {
                         AuthRejection::PasswordNotUtf8
@@ -2994,37 +3185,15 @@ impl Encrypted {
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
                 Ok(())
-            } else if method == b"publickey" {
-                let Some(user) = user else {
-                    // No method but `password` takes a user name that is not
-                    // UTF-8. The request is still read in full, as for any
-                    // user: a malformed one ends the connection.
-                    let is_real = map_err!(u8::decode(r))?;
-                    let _algorithm = map_err!(String::decode(r))?;
-                    let _key = read_string(original_packet, r)?;
-                    if is_real != 0 {
-                        let _signature = read_string(original_packet, r)?;
-                    }
-                    map_err!(ensure_end(r))?;
-                    let auth_request =
-                        if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
-                            a
-                        } else {
-                            unreachable!()
-                        };
-                    auth_user.clear();
-                    let rejected =
-                        Rejected::counted(user_bytes, method, AuthRejection::UserNotUtf8);
-                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
-                    return Ok(());
-                };
+            } else if method == b"publickey" || (as_openssh && method == PUBLICKEY_HOSTBOUND) {
                 self.server_read_auth_request_pk(
                     until,
                     handler,
                     original_packet,
                     auth_user,
-                    user,
+                    &names,
                     r,
+                    config,
                 )
                 .await
             } else if method == b"none" {
@@ -3053,6 +3222,9 @@ impl Encrypted {
 
                 let auth = handler.auth_none(user).await?;
                 if let Auth::Accept = auth {
+                    if !connection {
+                        return Err(Error::Inconsistent.into());
+                    }
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
                 } else {
@@ -3074,7 +3246,14 @@ impl Encrypted {
                     }
                     let rejected = Rejected {
                         counted,
-                        ..Rejected::counted(user_bytes, method, AuthRejection::Handler)
+                        ..Rejected::counted(
+                            user_bytes,
+                            method,
+                            match connection {
+                                true => AuthRejection::Handler,
+                                false => AuthRejection::Service,
+                            },
+                        )
                     };
                     reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
@@ -3086,9 +3265,14 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                let _ = map_err!(String::decode(r))?; // language_tag, deprecated.
-                let submethods = str::from_utf8(read_string(original_packet, r)?)
-                    .map_err(|_| Error::Inconsistent)?;
+                let language = read_text(original_packet, r, as_openssh)?; // deprecated
+                let submethods = read_text(original_packet, r, as_openssh)?;
+                if !as_openssh
+                    && (str::from_utf8(language).is_err() || str::from_utf8(submethods).is_err())
+                {
+                    return Err(Error::Inconsistent.into());
+                }
+                let submethods = String::from_utf8_lossy(submethods);
                 map_err!(ensure_end(r))?;
                 auth_user.clear();
                 let Some(user) = user else {
@@ -3104,7 +3288,7 @@ impl Encrypted {
                     expected_responses: 0,
                 });
                 let auth = handler
-                    .auth_keyboard_interactive(user, submethods, None)
+                    .auth_keyboard_interactive(user, &submethods, None)
                     .await?;
                 if reply_userauth_info_response(
                     until,
@@ -3145,269 +3329,279 @@ thread_local! {
 }
 
 impl Encrypted {
+    /// Reads and checks a `publickey` request in the order of OpenSSH's
+    /// `userauth_pubkey`: what comes first decides whether a request with
+    /// more than one fault is refused or ends the connection.
+    #[allow(clippy::too_many_arguments)]
     async fn server_read_auth_request_pk<H: Handler + Send>(
         &mut self,
         until: Instant,
         handler: &mut H,
         original_packet: &[u8],
         auth_user: &mut String,
-        user: &str,
+        names: &RequestNames<'_>,
         r: &mut Decoder<&[u8]>,
+        config: &Config,
     ) -> Result<(), H::Error> {
         let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
             a
         } else {
             unreachable!()
         };
+        macro_rules! reject {
+            ($reason:expr) => {{
+                auth_user.clear();
+                let rejected = Rejected::counted(names.user, b"publickey", $reason);
+                return reject_request(handler, until, &mut self.write, auth_request, rejected)
+                    .await;
+            }};
+        }
+        let as_openssh = config.openssh_connection;
+        let user = str::from_utf8(names.user);
 
-        let is_real = map_err!(u8::decode(r))?;
-
-        let pubkey_algo = read_string(original_packet, r)?;
-        let pubkey_key = read_string(original_packet, r)?;
-        // A name that is not UTF-8 names no algorithm: it fails below.
-        let pubkey_algo = str::from_utf8(pubkey_algo).unwrap_or_default();
-        let key_or_cert = decode_offered_key(pubkey_algo, pubkey_key);
-
-        // Parse the public key or certificate
-        match key_or_cert {
-            Ok(pk_or_cert) => {
-                debug!("is_real = {is_real:?}");
-
-                // Handle certificates specifically
-                let pubkey = match pk_or_cert {
-                    PublicKeyOrCertificate::PublicKey { ref key, .. } => key.clone(),
-                    PublicKeyOrCertificate::Certificate(ref cert) => {
-                        if !cert.cert_type().is_user() {
-                            warn!("Certificate is not a user certificate");
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
-                            return Ok(());
-                        }
-
-                        // Validate certificate expiration. The bounds are None
-                        // for OpenSSH's "always valid" sentinels (PROTOCOL.certkeys),
-                        // which skips the corresponding check.
-                        let now = SystemTime::now();
-                        if cert.valid_after_time().map(|t| now < t).unwrap_or_default()
-                            || cert
-                                .valid_before_time()
-                                .map(|t| now > t)
-                                .unwrap_or_default()
-                        {
-                            warn!("Certificate is expired or not yet valid");
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
-                            return Ok(());
-                        }
-
-                        // Verify the certificate’s signature
-                        if cert.verify_signature().is_err() {
-                            warn!("Certificate signature is invalid");
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
-                            return Ok(());
-                        }
-
-                        // Use certificate's public key for authentication
-                        PublicKey::new(cert.public_key().clone(), "")
-                    }
+        let signed = map_err!(u8::decode(r))?;
+        let algorithm_name = read_text(original_packet, r, as_openssh)?;
+        let key_blob = read_string(original_packet, r)?;
+        let host_key = match names.method {
+            PUBLICKEY_HOSTBOUND => {
+                // The key of the first exchange, the one before any login.
+                let ours = match &self.exchange {
+                    Some(exchange) => &exchange.server_host_key[..],
+                    None => &[],
                 };
-
-                // The algorithm named in the request (RFC 4252 §7). For a
-                // certificate, the signature algorithm its type maps to.
-                let requested_algo = match pk_or_cert {
-                    PublicKeyOrCertificate::PublicKey { .. } => {
-                        ssh_key::Algorithm::new(pubkey_algo)
-                    }
-                    PublicKeyOrCertificate::Certificate(_) => {
-                        ssh_key::Algorithm::new_certificate_ext(pubkey_algo)
-                    }
-                };
-
-                if is_real != 0 {
-                    // `r` decodes the tail of `original_packet`, so the
-                    // signed prefix is everything it has consumed so far.
-                    let sig_init_buffer = {
-                        let init_len = original_packet.len() - r.remaining_len();
-                        #[allow(clippy::indexing_slicing)] // length checked
-                        &original_packet[0..init_len]
-                    };
-
-                    let accepted_probe_matches = if let Some(CurrentRequest::PublicKey {
-                        key,
-                        algo,
-                        sent_pk_ok,
-                    }) = &auth_request.current
-                    {
-                        *sent_pk_ok
-                            && algo.as_slice() == pubkey_algo.as_bytes()
-                            && key.as_slice() == pubkey_key
-                    } else {
-                        false
-                    };
-
-                    let encoded_signature = map_err!(Vec::<u8>::decode(r))?;
-
-                    let mut signature_reader =
-                        map_err!(Decoder::new(encoded_signature.as_slice()))?;
-                    let sig = map_err!(Signature::decode(&mut signature_reader))?;
-                    map_err!(ensure_end(&signature_reader))?;
-                    map_err!(ensure_end(r))?;
-
-                    // RFC 4252 §7 / RFC 8332 §3: the signature must use the
-                    // algorithm named in the request. Otherwise a client can
-                    // announce rsa-sha2-512 and sign with ssh-rsa (SHA-1).
-                    let algorithm = match requested_algo {
-                        Ok(algo) if algo == sig.algorithm() => algo,
-                        requested => {
-                            debug!("signature algorithm does not match the requested one");
-                            auth_user.clear();
-                            let reason = if requested.is_ok() {
-                                AuthRejection::InvalidSignature
-                            } else {
-                                AuthRejection::PublicKeyAlgorithm
-                            };
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", reason)).await?;
-                            return Ok(());
-                        }
-                    };
-
-                    let is_valid = if accepted_probe_matches && user == auth_user {
-                        true
-                    } else {
-                        auth_user.clear();
-                        auth_user.push_str(user);
-                        let offer = PublicKeyOffer {
-                            public_key: &pubkey,
-                            algorithm: &algorithm,
-                        };
-                        let auth = handler.auth_publickey_offered(user, offer).await?;
-                        auth == Auth::Accept
-                    };
-
-                    if is_valid {
-                        let session_id = self.session_id.as_ref();
-                        #[allow(clippy::blocks_in_conditions)]
-                        if SIGNATURE_BUFFER.with(|buf| {
-                            let mut buf = buf.borrow_mut();
-                            buf.clear();
-                            map_err!(session_id.encode(&mut *buf))?;
-                            buf.extend_from_slice(sig_init_buffer);
-
-                            Ok(Verifier::verify(&pubkey, &buf, &sig).is_ok())
-                        })? {
-                            debug!("signature verified");
-                            let auth = match pk_or_cert {
-                                PublicKeyOrCertificate::PublicKey { ref key, .. } => {
-                                    let key = VerifiedPublicKey {
-                                        public_key: key,
-                                        algorithm: &algorithm,
-                                    };
-                                    handler.auth_publickey(user, key).await?
-                                }
-                                PublicKeyOrCertificate::Certificate(ref cert) => {
-                                    handler.auth_openssh_certificate(user, cert).await?
-                                }
-                            };
-
-                            if auth == Auth::Accept {
-                                server_auth_request_success(&mut self.write);
-                                self.state = EncryptedState::InitCompression;
-                            } else {
-                                if let Auth::Reject {
-                                    proceed_with_methods,
-                                    partial_success,
-                                } = auth
-                                {
-                                    auth_request.partial_success = partial_success;
-                                    if let Some(methods) = proceed_with_methods {
-                                        auth_request.methods = methods;
-                                    }
-                                }
-                                auth_user.clear();
-                                reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
-                            }
-                        } else {
-                            debug!("signature wrong");
-                            auth_user.clear();
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidSignature)).await?;
-                        }
-                    } else {
-                        auth_user.clear();
-                        reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
-                    }
-                    Ok(())
-                } else {
-                    map_err!(ensure_end(r))?;
-                    auth_user.clear();
-                    let Ok(algorithm) = requested_algo else {
-                        // Not reached: decoding the key already parsed this
-                        // name. A signed request would be rejected anyway.
-                        debug!("unknown public key algorithm: {pubkey_algo:?}");
-                        reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::PublicKeyAlgorithm)).await?;
-                        return Ok(());
-                    };
-                    auth_user.push_str(user);
-                    let offer = PublicKeyOffer {
-                        public_key: &pubkey,
-                        algorithm: &algorithm,
-                    };
-                    let auth = handler.auth_publickey_offered(user, offer).await?;
-                    match auth {
-                        Auth::Accept => {
-                            debug!("pubkey_key: {pubkey_key:?}");
-                            push_packet!(self.write, {
-                                self.write.push(msg::USERAUTH_PK_OK);
-                                map_err!(pubkey_algo.encode(&mut self.write))?;
-                                map_err!(pubkey_key.encode(&mut self.write))?;
-                            });
-
-                            auth_request.current = Some(CurrentRequest::PublicKey {
-                                key: pubkey_key.to_vec(),
-                                algo: pubkey_algo.into(),
-                                sent_pk_ok: true,
-                            });
-                        }
-                        auth => {
-                            if let Auth::Reject {
-                                proceed_with_methods,
-                                partial_success,
-                            } = auth
-                            {
-                                auth_request.partial_success = partial_success;
-                                if let Some(methods) = proceed_with_methods {
-                                    auth_request.methods = methods;
-                                }
-                            }
-                            auth_user.clear();
-                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
-                        }
-                    }
-                    Ok(())
+                let named = read_string(original_packet, r)?;
+                if ours.is_empty() || !named.starts_with(ours) {
+                    return Err(Error::Inconsistent.into());
                 }
+                Some(ours)
             }
+            _ => None,
+        };
+        let signed_len = original_packet.len() - r.remaining_len();
+
+        // A name that is not UTF-8 names no algorithm.
+        let offered = str::from_utf8(algorithm_name)
+            .map_err(|_| ssh_key::Error::AlgorithmUnknown)
+            .and_then(|name| decode_offered_key(name, key_blob));
+        let (pk_or_cert, algorithm) = match offered {
+            Ok(offered) => offered,
             Err(e) => {
                 // As OpenSSH's sshd, a key russh cannot use is a failed
                 // attempt, not a reason to drop the connection.
-                let reason = match e {
+                debug!("public key error: {e}");
+                if user.is_err() && !as_openssh {
+                    if signed != 0 {
+                        read_string(original_packet, r)?;
+                    }
+                    map_err!(ensure_end(r))?;
+                }
+                reject!(match e {
+                    _ if user.is_err() => AuthRejection::UserNotUtf8,
                     ssh_key::Error::CertificateValidation | ssh_key::Error::Time => {
                         AuthRejection::InvalidCertificate
                     }
                     _ => AuthRejection::PublicKeyAlgorithm,
+                })
+            }
+        };
+        let pubkey = pk_or_cert.public_key();
+        let offer = PublicKeyOffer {
+            public_key: &pubkey,
+            algorithm: &algorithm,
+        };
+
+        // sshd accepts no signature with SHA-1 unless it is told to, and
+        // refuses it before it reads on.
+        if as_openssh
+            && matches!(algorithm, ssh_key::Algorithm::Rsa { hash: None })
+            && !config.preferred.key.contains(&algorithm)
+        {
+            if let Ok(user) = user {
+                handler.auth_publickey_offered(user, offer).await?;
+            }
+            reject!(AuthRejection::PublicKeyAlgorithm);
+        }
+
+        let signature = match signed {
+            0 => None,
+            _ => Some(decode_signature(read_string(original_packet, r)?)),
+        };
+        if let Some(Err(_)) = signature
+            && !as_openssh
+        {
+            return Err(Error::Inconsistent.into());
+        }
+        map_err!(ensure_end(r))?;
+
+        let Ok(user) = user else {
+            // No method but `password` takes a user name that is not UTF-8.
+            reject!(AuthRejection::UserNotUtf8)
+        };
+        if let PublicKeyOrCertificate::Certificate(ref cert) = pk_or_cert
+            && !usable_certificate(cert)
+        {
+            reject!(AuthRejection::InvalidCertificate);
+        }
+
+        let accepted_probe_matches = matches!(
+            &auth_request.current,
+            Some(CurrentRequest::PublicKey { key, algo, sent_pk_ok: true })
+                if algo == algorithm_name && key == key_blob
+        );
+        let is_valid = if signature.is_some() && accepted_probe_matches && user == auth_user {
+            true
+        } else {
+            let auth = handler.auth_publickey_offered(user, offer).await?;
+            if let Auth::Reject {
+                proceed_with_methods,
+                partial_success,
+            } = &auth
+                && signature.is_none()
+            {
+                auth_request.partial_success = *partial_success;
+                if let Some(methods) = proceed_with_methods {
+                    auth_request.methods = methods.clone();
+                }
+            }
+            auth == Auth::Accept
+        };
+        if names.service != b"ssh-connection" {
+            auth_request.partial_success = false;
+            reject!(AuthRejection::Service);
+        }
+        if !is_valid {
+            reject!(AuthRejection::Handler);
+        }
+        auth_user.clear();
+        auth_user.push_str(user);
+
+        let Some(signature) = signature else {
+            push_packet!(self.write, {
+                self.write.push(msg::USERAUTH_PK_OK);
+                map_err!(algorithm_name.encode(&mut self.write))?;
+                map_err!(key_blob.encode(&mut self.write))?;
+            });
+            auth_request.current = Some(CurrentRequest::PublicKey {
+                key: key_blob.to_vec(),
+                algo: algorithm_name.to_vec(),
+                sent_pk_ok: true,
+            });
+            return Ok(());
+        };
+
+        // RFC 4252 §7 / RFC 8332 §3: the signature must use the algorithm
+        // named in the request. Otherwise a client can announce rsa-sha2-512
+        // and sign with ssh-rsa (SHA-1).
+        let signature = match signature {
+            Ok(signature) if signature.algorithm() == algorithm => signature,
+            _ => {
+                debug!("signature algorithm does not match the requested one");
+                reject!(AuthRejection::InvalidSignature)
+            }
+        };
+        let session_id = self.session_id.as_ref();
+        let verified = SIGNATURE_BUFFER.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            session_id.encode(&mut *buf)?;
+            if as_openssh {
+                // sshd signs the request as it read it.
+                let style = names.style.map(|style| [b":", style].concat());
+                buf.push(msg::USERAUTH_REQUEST);
+                [names.user, style.as_deref().unwrap_or_default()]
+                    .concat()
+                    .encode(&mut *buf)?;
+                names.service.encode(&mut *buf)?;
+                names.method.encode(&mut *buf)?;
+                buf.push(signed);
+                algorithm_name.encode(&mut *buf)?;
+                key_blob.encode(&mut *buf)?;
+                if let Some(host_key) = host_key {
+                    host_key.encode(&mut *buf)?;
+                }
+            } else {
+                // `r` had read this much of the packet.
+                buf.extend_from_slice(original_packet.get(..signed_len).unwrap_or_default());
+            }
+            Ok::<_, Error>(Verifier::verify(&pubkey, &buf, &signature).is_ok())
+        })?;
+        if !verified {
+            debug!("signature wrong");
+            reject!(AuthRejection::InvalidSignature);
+        }
+        debug!("signature verified");
+        let auth = match pk_or_cert {
+            PublicKeyOrCertificate::PublicKey { ref key, .. } => {
+                let key = VerifiedPublicKey {
+                    public_key: key,
+                    algorithm: &algorithm,
                 };
-                debug!("public key error: {e}");
-                reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", reason)).await?;
-                Ok(())
+                handler.auth_publickey(user, key).await?
+            }
+            PublicKeyOrCertificate::Certificate(ref cert) => {
+                handler.auth_openssh_certificate(user, cert).await?
+            }
+        };
+        if auth == Auth::Accept {
+            server_auth_request_success(&mut self.write);
+            self.state = EncryptedState::InitCompression;
+            return Ok(());
+        }
+        if let Auth::Reject {
+            proceed_with_methods,
+            partial_success,
+        } = auth
+        {
+            auth_request.partial_success = partial_success;
+            if let Some(methods) = proceed_with_methods {
+                auth_request.methods = methods;
             }
         }
+        reject!(AuthRejection::Handler)
     }
+}
+
+/// The signature in a `publickey` request.
+fn decode_signature(encoded: &[u8]) -> Result<Signature, Error> {
+    let mut r = Decoder::new(encoded)?;
+    let signature = Signature::decode(&mut r)?;
+    ensure_end(&r)?;
+    Ok(signature)
+}
+
+/// Whether a certificate is a user's, valid now, and signed by its CA.
+fn usable_certificate(cert: &Certificate) -> bool {
+    if !cert.cert_type().is_user() {
+        warn!("Certificate is not a user certificate");
+        return false;
+    }
+    // The bounds are None for OpenSSH's "always valid" sentinels
+    // (PROTOCOL.certkeys), which skips the corresponding check.
+    let now = SystemTime::now();
+    if cert.valid_after_time().is_some_and(|t| now < t)
+        || cert.valid_before_time().is_some_and(|t| now > t)
+    {
+        warn!("Certificate is expired or not yet valid");
+        return false;
+    }
+    if cert.verify_signature().is_err() {
+        warn!("Certificate signature is invalid");
+        return false;
+    }
+    true
 }
 
 /// Decodes the key or certificate of a `publickey` request, which must be of
 /// the type the request names (RFC 4252, section 7), as OpenSSH's sshd
 /// requires. A name russh does not know fails, as does a key of an unknown
 /// algorithm: russh cannot verify its signatures.
+///
+/// Returns the algorithm it names too, which for a certificate is the one its
+/// signatures are made with.
 fn decode_offered_key(
     pubkey_algo: &str,
     pubkey_key: &[u8],
-) -> Result<PublicKeyOrCertificate, ssh_key::Error> {
+) -> Result<(PublicKeyOrCertificate, ssh_key::Algorithm), ssh_key::Error> {
     let key_or_cert = PublicKeyOrCertificate::decode(pubkey_algo, pubkey_key)?;
     let (named, actual) = match key_or_cert {
         PublicKeyOrCertificate::PublicKey { ref key, .. } => {
@@ -3425,7 +3619,7 @@ fn decode_offered_key(
         (named, actual) => named == actual,
     };
     if same_type {
-        Ok(key_or_cert)
+        Ok((key_or_cert, named))
     } else {
         Err(ssh_key::Error::AlgorithmUnknown)
     }
@@ -3617,17 +3811,6 @@ fn push_userauth_info_request(
 }
 
 impl Session {
-    /// End the connection as OpenSSH's `ssh_packet_disconnect` does.
-    async fn refuse_connection<H: Handler + Send>(
-        &mut self,
-        handler: &mut H,
-        text: &str,
-    ) -> Result<(), H::Error> {
-        handler.protocol_error(text, self).await?;
-        map_err!(self.common.disconnect(Disconnect::ProtocolError, text, ""))?;
-        Ok(())
-    }
-
     /// What OpenSSH's sshd checks of a channel message before it looks at the
     /// channel's program (`channel_from_packet_id` and the `channel_input_*`
     /// functions in `channels.c`, `server_input_channel_req` in

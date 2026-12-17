@@ -369,6 +369,9 @@ pub struct AuthRequest {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) max_rejections: usize,
     pub(crate) banner_sent: bool,
+    /// A `none` request was read.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) none_used: bool,
 }
 
 #[doc(hidden)]
@@ -377,7 +380,14 @@ pub(crate) struct AuthPrincipal {
     /// The user name as the client sent it: names that are not UTF-8 must
     /// not be told apart by a lossy conversion.
     user: Vec<u8>,
-    service: String,
+    service: Vec<u8>,
+}
+
+impl AuthPrincipal {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn names(&self) -> (&[u8], &[u8]) {
+        (&self.user, &self.service)
+    }
 }
 
 #[doc(hidden)]
@@ -413,6 +423,7 @@ impl AuthRequest {
             rejection_count: 0,
             max_rejections,
             banner_sent: false,
+            none_used: false,
         }
     }
 
@@ -436,6 +447,7 @@ impl AuthRequest {
             rejection_count: 0,
             max_rejections: 0,
             banner_sent: false,
+            none_used: false,
         }
     }
 
@@ -446,13 +458,13 @@ impl AuthRequest {
         self.max_rejections > 0 && self.rejection_count >= self.max_rejections
     }
 
-    pub(crate) fn bind_or_reset_principal(&mut self, user: &[u8], service: &str) -> bool {
+    pub(crate) fn bind_or_reset_principal(&mut self, user: &[u8], service: &[u8]) -> bool {
         match &self.principal {
             Some(bound) if bound.user == user && bound.service == service => false,
             _ => {
                 self.principal = Some(AuthPrincipal {
                     user: user.to_vec(),
-                    service: service.to_owned(),
+                    service: service.to_vec(),
                 });
                 self.methods = self.initial_methods.clone();
                 self.partial_success = false;

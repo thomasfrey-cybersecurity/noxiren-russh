@@ -263,7 +263,7 @@ impl<C> CommonSession<C> {
         self.encrypted = Some(Encrypted {
             exchange: Some(match role {
                 Role::Client => Exchange::default(),
-                // `maybe_send_ext_info` reads the client's KEXINIT.
+                // The authentication reads the host key.
                 Role::Server => newkeys.exchange,
             }),
             kex: newkeys.kex,
@@ -345,13 +345,13 @@ impl<C> CommonSession<C> {
     pub fn disconnect(
         &mut self,
         reason: Disconnect,
-        description: &str,
+        description: impl AsRef<[u8]>,
         language_tag: &str,
     ) -> Result<(), crate::Error> {
         let payload = |buf: &mut Vec<u8>| -> Result<(), crate::Error> {
             msg::DISCONNECT.encode(buf)?;
             (reason as u32).encode(buf)?;
-            description.encode(buf)?;
+            description.as_ref().encode(buf)?;
             language_tag.encode(buf)?;
             Ok(())
         };
@@ -1264,6 +1264,8 @@ pub struct Exchange {
     pub client_ephemeral: Vec<u8>,
     pub server_ephemeral: Vec<u8>,
     pub gex: Option<(GexParams, DhGroup)>,
+    /// The host key or certificate a server sent.
+    pub server_host_key: Bytes,
 }
 
 impl Exchange {

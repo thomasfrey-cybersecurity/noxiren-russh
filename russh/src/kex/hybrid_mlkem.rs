@@ -305,6 +305,7 @@ mod tests {
             client_ephemeral: client_ephemeral.clone(),
             server_ephemeral: Vec::new(),
             gex: None,
+            server_host_key: Default::default(),
         };
 
         server_kex

@@ -398,16 +398,16 @@ impl ServerKex {
                     _ => None,
                 };
 
+                let host_key = match certificate_blob {
+                    Some(blob) => blob,
+                    None => key.public_key().to_bytes().map_err(Error::from)?,
+                };
                 let hash = HASH_BUF.with(|buffer| {
                     let mut buffer = buffer.borrow_mut();
                     buffer.clear();
 
                     let mut pubkey_vec = Vec::new();
-                    if let Some(blob) = &certificate_blob {
-                        blob.encode(&mut pubkey_vec)?;
-                    } else {
-                        key.public_key().to_bytes()?.encode(&mut pubkey_vec)?;
-                    }
+                    host_key.encode(&mut pubkey_vec)?;
 
                     let hash = kex.compute_exchange_hash(&pubkey_vec, exchange, &mut buffer)?;
 
@@ -428,16 +428,13 @@ impl ServerKex {
                         false => &msg::KEX_ECDH_REPLY,
                     }
                     .encode(w)?;
-                    if let Some(blob) = &certificate_blob {
-                        blob.encode(w)?;
-                    } else {
-                        key.public_key().to_bytes()?.encode(w)?;
-                    }
+                    host_key.encode(w)?;
                     exchange.server_ephemeral.encode(w)?;
                     signature.encode(w)?;
                     Ok(())
                 })?;
 
+                self.exchange.server_host_key = host_key.into();
                 let (newkeys, sealing_key) = compute_keys(
                     hash,
                     kex,
