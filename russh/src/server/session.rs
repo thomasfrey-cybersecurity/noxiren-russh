@@ -75,6 +75,13 @@ impl Leaving {
     }
 }
 
+/// How a program ended: with a status, or by a signal with whether it dumped
+/// its core, a text and the language of that.
+enum Exit<'a> {
+    Status(u32),
+    Signal(Sig, bool, &'a str, &'a str),
+}
+
 /// The software and version a client's identification names, after
 /// "SSH-2.0-", which OpenSSH's `compat_banner` matches.
 fn client_software(client_id: &[u8]) -> &[u8] {
@@ -726,7 +733,7 @@ impl Session {
                 self.xon_xoff_request(id, client_can_do)?;
             }
             Msg::Channel(id, ChannelMsg::ExitStatus { exit_status }) => {
-                self.exit_status_request(id, exit_status)?;
+                self.exit_request(id, &Exit::Status(exit_status), true)?;
             }
             Msg::Channel(
                 id,
@@ -737,7 +744,8 @@ impl Session {
                     lang_tag,
                 },
             ) => {
-                self.exit_signal_request(id, signal_name, core_dumped, &error_message, &lang_tag)?;
+                let exit = Exit::Signal(signal_name, core_dumped, &error_message, &lang_tag);
+                self.exit_request(id, &exit, true)?;
             }
             Msg::Channel(id, ChannelMsg::WindowAdjusted { new_size }) => {
                 debug!("window adjusted to {new_size:?} for channel {id:?}");
@@ -1714,16 +1722,15 @@ impl Session {
 
     /// Send the exit status of a program, behind the data sent before it.
     /// With [`Config::openssh_connection`] it goes out at once, as sshd
-    /// sends it, ahead of data that still waits for the client's window.
+    /// sends it, ahead of data that still waits for the client's window; one
+    /// sent through a [`Handle`] keeps its place in the handle's queue.
     pub fn exit_status_request(
         &mut self,
         channel: ChannelId,
         exit_status: u32,
     ) -> Result<(), Error> {
-        self.exit_request(channel, "exit-status", |message| {
-            exit_status.encode(message)?;
-            Ok(())
-        })
+        let queued = !self.common.config.openssh_connection;
+        self.exit_request(channel, &Exit::Status(exit_status), queued)
     }
 
     /// If the program was killed by a signal, send the details about the
@@ -1737,21 +1744,14 @@ impl Session {
         error_message: &str,
         language_tag: &str,
     ) -> Result<(), Error> {
-        self.exit_request(channel, "exit-signal", |message| {
-            signal.name().encode(message)?;
-            (core_dumped as u8).encode(message)?;
-            error_message.encode(message)?;
-            language_tag.encode(message)?;
-            Ok(())
-        })
+        let queued = !self.common.config.openssh_connection;
+        let exit = Exit::Signal(signal, core_dumped, error_message, language_tag);
+        self.exit_request(channel, &exit, queued)
     }
 
-    fn exit_request(
-        &mut self,
-        id: ChannelId,
-        name: &str,
-        body: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    /// Tell the client how a program ended, behind the channel's data if
+    /// `queued`.
+    fn exit_request(&mut self, id: ChannelId, exit: &Exit<'_>, queued: bool) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&id)
             && !channel.local_close_sent
@@ -1759,13 +1759,25 @@ impl Session {
             assert!(channel.confirmed);
             let mut message = vec![msg::CHANNEL_REQUEST];
             channel.recipient_channel.encode(&mut message)?;
-            name.encode(&mut message)?;
-            0u8.encode(&mut message)?;
-            body(&mut message)?;
-            if self.common.config.openssh_connection {
-                push_packet!(enc.write, enc.write.extend_from_slice(&message));
-            } else {
+            match exit {
+                Exit::Status(status) => {
+                    "exit-status".encode(&mut message)?;
+                    0u8.encode(&mut message)?;
+                    status.encode(&mut message)?;
+                }
+                Exit::Signal(signal, core_dumped, error_message, language_tag) => {
+                    "exit-signal".encode(&mut message)?;
+                    0u8.encode(&mut message)?;
+                    signal.name().encode(&mut message)?;
+                    u8::from(*core_dumped).encode(&mut message)?;
+                    error_message.encode(&mut message)?;
+                    language_tag.encode(&mut message)?;
+                }
+            }
+            if queued {
                 enc.exit_behind_data(id, message);
+            } else {
+                push_packet!(enc.write, enc.write.extend_from_slice(&message));
             }
         }
         Ok(())
