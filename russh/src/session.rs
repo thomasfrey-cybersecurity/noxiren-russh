@@ -282,8 +282,12 @@ impl<C> CommonSession<C> {
         self.encrypted = Some(Encrypted {
             exchange: Some(match role {
                 Role::Client => Exchange::default(),
-                // The authentication reads the host key.
-                Role::Server => newkeys.exchange,
+                // The authentication reads the host key. The KEXINITs, which
+                // the client may have filled, are of no use any more.
+                Role::Server => Exchange {
+                    server_host_key: newkeys.exchange.server_host_key,
+                    ..Exchange::default()
+                },
             }),
             kex: newkeys.kex,
             key: newkeys.key,
