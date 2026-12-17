@@ -14,6 +14,63 @@ pub(crate) fn ensure_end(reader: &Decoder<impl Reader>) -> Result<(), crate::Err
     Ok(reader.ensure_finished()?)
 }
 
+/// Reads the strings of a message that a person or a program is to read.
+///
+/// By default each has to be UTF-8. OpenSSH's sshd reads them as C strings
+/// ([`c_string`]) of any bytes: what is not UTF-8 gets U+FFFD in its place, and
+/// [`Self::changed`] tells that a text is not what came.
+#[derive(Debug, Default)]
+pub(crate) struct TextReader {
+    as_openssh: bool,
+    pub(crate) changed: bool,
+}
+
+impl TextReader {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn new(as_openssh: bool) -> Self {
+        Self {
+            as_openssh,
+            changed: false,
+        }
+    }
+
+    pub(crate) fn text<R: Reader>(&mut self, r: &mut Decoder<R>) -> Result<String, crate::Error> {
+        if !self.as_openssh {
+            return Ok(map_err!(String::decode(r))?);
+        }
+        let bytes = self.bytes(r)?;
+        let text = String::from_utf8_lossy(&bytes);
+        self.changed |= matches!(text, std::borrow::Cow::Owned(_));
+        Ok(text.into_owned())
+    }
+
+    /// [`decode_name`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn name<R: Reader>(
+        &mut self,
+        r: &mut Decoder<R>,
+    ) -> Result<bytes::Bytes, crate::Error> {
+        let len = r.remaining_len();
+        let name = decode_name(r)?;
+        self.changed |= name.len() + 4 < len - r.remaining_len();
+        Ok(name)
+    }
+
+    /// One that need not be UTF-8 by default either.
+    pub(crate) fn bytes<R: Reader>(
+        &mut self,
+        r: &mut Decoder<R>,
+    ) -> Result<bytes::Bytes, crate::Error> {
+        let mut bytes = map_err!(bytes::Bytes::decode(r))?;
+        if self.as_openssh {
+            let len = c_string(&bytes)?.len();
+            self.changed |= len < bytes.len();
+            bytes.truncate(len);
+        }
+        Ok(bytes)
+    }
+}
+
 /// The name of a request or a channel type as OpenSSH reads it (a C
 /// string): one NUL at its end is dropped and one inside is an error. A name
 /// that is not UTF-8 is an unknown one, not a broken message: compare
@@ -53,7 +110,7 @@ impl OpenChannelMessage {
     /// intentionally opaque so applications can implement extension-specific
     /// parsing and compatibility behavior.
     pub fn parse<R: Reader>(r: &mut Decoder<R>) -> Result<Self, crate::Error> {
-        let msg = Self::parse_any_packet_size(r)?;
+        let msg = Self::parse_with(r, &mut TextReader::default())?;
         // A zero max packet size can never be satisfied, so writes would stall forever.
         if msg.recipient_maximum_packet_size == 0 {
             return Err(crate::Error::Inconsistent);
@@ -61,19 +118,28 @@ impl OpenChannelMessage {
         Ok(msg)
     }
 
-    /// [`Self::parse`] for a peer that may announce a maximum packet size of
-    /// zero, which OpenSSH's sshd accepts: nothing is ever sent to it.
-    pub(crate) fn parse_any_packet_size<R: Reader>(
+    /// [`Self::parse`] with the strings as `texts` reads them, for a peer that
+    /// may announce a maximum packet size of zero, which OpenSSH's sshd
+    /// accepts: nothing is ever sent to it. What is in an open of a type sshd
+    /// does not know is not looked at if `texts` reads as sshd.
+    pub(crate) fn parse_with<R: Reader>(
         r: &mut Decoder<R>,
+        texts: &mut TextReader,
     ) -> Result<Self, crate::Error> {
         // https://tools.ietf.org/html/rfc4254#section-5.1
-        let raw_type = decode_name(r)?;
+        let raw_type = texts.name(r)?;
         let typ = name_text(&raw_type).into_owned();
         let sender = map_err!(u32::decode(r))?;
         let window = map_err!(u32::decode(r))?;
         let maxpacket = map_err!(u32::decode(r))?;
 
         let typ = match typ.as_str() {
+            "x11" | "forwarded-tcpip" | "forwarded-streamlocal@openssh.com"
+            | "auth-agent@openssh.com"
+                if texts.as_openssh =>
+            {
+                ChannelType::Unknown { typ }
+            }
             "session" => {
                 ensure_end(r)?;
                 ChannelType::Session
@@ -88,25 +154,29 @@ impl OpenChannelMessage {
                 }
             }
             "direct-tcpip" => {
-                let info = TcpChannelInfo::decode(r)?;
+                let info = TcpChannelInfo::read(r, texts)?;
                 ensure_end(r)?;
                 ChannelType::DirectTcpip(info)
             }
             "direct-streamlocal@openssh.com" => {
-                let info = StreamLocalChannelInfo::decode(r)?;
-                String::decode(r)?; // originator address/reserved
+                let info = StreamLocalChannelInfo {
+                    socket_path: texts.text(r)?,
+                };
+                texts.text(r)?; // originator address/reserved
                 u32::decode(r)?; // originator port/reserved
                 ensure_end(r)?;
                 ChannelType::DirectStreamLocal(info)
             }
             "forwarded-tcpip" => {
-                let info = TcpChannelInfo::decode(r)?;
+                let info = TcpChannelInfo::read(r, texts)?;
                 ensure_end(r)?;
                 ChannelType::ForwardedTcpIp(info)
             }
             "forwarded-streamlocal@openssh.com" => {
-                let info = StreamLocalChannelInfo::decode(r)?;
-                String::decode(r)?; // reserved
+                let info = StreamLocalChannelInfo {
+                    socket_path: texts.text(r)?,
+                };
+                texts.text(r)?; // reserved
                 ensure_end(r)?;
                 ChannelType::ForwardedStreamLocal(info)
             }
@@ -185,29 +255,13 @@ pub struct StreamLocalChannelInfo {
     pub socket_path: String,
 }
 
-impl Decode for StreamLocalChannelInfo {
-    type Error = ssh_encoding::Error;
-
-    fn decode(r: &mut Decoder<impl Reader>) -> Result<Self, Self::Error> {
-        let socket_path = String::decode(r)?.to_owned();
-        Ok(Self { socket_path })
-    }
-}
-
-impl Decode for TcpChannelInfo {
-    type Error = ssh_encoding::Error;
-
-    fn decode(r: &mut Decoder<impl Reader>) -> Result<Self, Self::Error> {
-        let host_to_connect = String::decode(r)?;
-        let port_to_connect = u32::decode(r)?;
-        let originator_address = String::decode(r)?;
-        let originator_port = u32::decode(r)?;
-
+impl TcpChannelInfo {
+    fn read(r: &mut Decoder<impl Reader>, texts: &mut TextReader) -> Result<Self, crate::Error> {
         Ok(Self {
-            host_to_connect,
-            port_to_connect,
-            originator_address,
-            originator_port,
+            host_to_connect: texts.text(r)?,
+            port_to_connect: map_err!(u32::decode(r))?,
+            originator_address: texts.text(r)?,
+            originator_port: map_err!(u32::decode(r))?,
         })
     }
 }

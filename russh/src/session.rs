@@ -607,36 +607,20 @@ impl Encrypted {
         }
     }
 
-    /// Take `len` bytes of channel data (`extended`: of extended data) as
-    /// OpenSSH's sshd takes them (`channel_input_data` and
-    /// `channel_input_extended_data`), where the window is the application's
-    /// (`server::Config::manual_window`). `window_max` is the window granted
-    /// at once, of which a tenth may be exceeded; `ext_after_eof` is whether
-    /// the client is one sshd lets send extended data after its end of file.
+    /// Take `len` bytes of data for a program that started as OpenSSH's sshd
+    /// takes them (`channel_input_data`), where the window is the
+    /// application's (`server::Config::manual_window`). `window_max` is the
+    /// window granted at once, of which a tenth may be exceeded.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_input_openssh(
         &mut self,
         channel: ChannelId,
         len: usize,
-        extended: bool,
         window_max: u32,
-        ext_after_eof: bool,
     ) -> InputUse {
         let Some(channel) = self.channels.get_mut(&channel) else {
             return InputUse::Drop;
         };
-        // A session's program has not started.
-        if !channel.window_opened {
-            return InputUse::Drop;
-        }
-        if extended {
-            // sshd's sessions read no extended data from a client.
-            return if channel.peer_eof_received && !ext_after_eof {
-                InputUse::Refuse
-            } else {
-                InputUse::Drop
-            };
-        }
         let len = u32::try_from(len).unwrap_or(u32::MAX);
         if channel.peer_eof_received {
             channel.sender_window_size = channel.sender_window_size.saturating_sub(len);
@@ -710,7 +694,9 @@ impl Encrypted {
                 add.encode(&mut self.write)?;
             });
             channel.sender_window_size += add;
-            channel.window_opened = true;
+            if channel.program == crate::Program::NotStarted {
+                channel.program = crate::Program::Started;
+            }
         }
         Ok(())
     }
@@ -1223,7 +1209,8 @@ impl Encrypted {
                     pending_exit: Vec::new(),
                     local_close_sent: false,
                     peer_close_received: false,
-                    window_opened: true,
+                    program: crate::Program::Unknown,
+session: true,
                     window_exceeded: 0,
                     peer_eof_received: false,
                     takes_no_packets: false,
@@ -1374,7 +1361,8 @@ mod tests {
             pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
-            window_opened: true,
+            program: crate::Program::Unknown,
+session: true,
             window_exceeded: 0,
             peer_eof_received: false,
             takes_no_packets: false,
@@ -1435,7 +1423,8 @@ mod tests {
             pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
-            window_opened: true,
+            program: crate::Program::Unknown,
+session: true,
             window_exceeded: 0,
             peer_eof_received: false,
             takes_no_packets: false,

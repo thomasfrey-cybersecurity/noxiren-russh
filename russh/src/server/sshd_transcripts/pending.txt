@@ -2,29 +2,10 @@ channel, a program behind a shut window
 channel, both streams gather behind a shut window
 channel, close behind a shut window
 channel, data past the window
-channel, data, a byte behind it, after the client's close
-channel, data, a byte behind it, after the server's close
-channel, data, a byte behind it, before a program
-channel, data, no string, after the client's close
-channel, data, no string, after the server's close
-channel, data, no string, before a program
 channel, eow behind a shut window
 channel, eow to a program
-channel, extended data, a byte behind it, after the client's close
-channel, extended data, a byte behind it, after the end of file
-channel, extended data, a byte behind it, before a program
-channel, extended data, a byte behind it, to a program
-channel, extended data, after the client's close
-channel, extended data, no string, after the client's close
-channel, extended data, no string, after the end of file
-channel, extended data, no string, before a program
-channel, extended data, no string, to a program
-channel, extended data, no type, after the client's close
-channel, extended data, no type, after the end of file
 channel, extended data, no type, after the server's close
-channel, extended data, no type, before a program
 channel, extended data, no type, to a program
-channel, extended data, type 2, after the client's close
 channel, in one piece, a PING and a fatal message
 channel, in one piece, a request and a fatal message
 channel, in one piece, close and a request
@@ -43,150 +24,54 @@ channel, packets of 0
 channel, packets of 0 and a program that goes on
 channel, two programs, one behind a shut window
 compressed, large messages
-global, cancel, a byte behind it
-global, cancel, host not UTF-8
-global, forward
-global, forward, a byte behind it
-global, forward, host not UTF-8
-global, forward, no reply
-global, forward, port 70000
-global, forward, zero in the host
-global, no-more-sessions, a byte behind it
-global, socket cancel, a byte behind it
-global, socket forward, a byte behind it
-global, socket forward, not UTF-8
-global, zero at the end of the name
-open, auth-agent, a byte behind it
-open, direct-streamlocal, not UTF-8
-open, direct-tcpip, closed port
-open, direct-tcpip, host not UTF-8
-open, direct-tcpip, originator not UTF-8
-open, direct-tcpip, zero at the end of the host
-open, direct-tcpip, zero in the host
-open, forwarded-streamlocal, no body
-open, forwarded-tcpip, no body
-open, x11, no body
-order, after the login: CHANNEL_FAILURE
-order, after the login: CHANNEL_FAILURE, a byte behind it
-order, after the login: CHANNEL_SUCCESS
-order, after the login: CHANNEL_SUCCESS, empty
-order, after the login: REQUEST_FAILURE, a body
-order, in a re-key after KEXINIT: CHANNEL_FAILURE
-order, in a re-key after KEXINIT: CHANNEL_FAILURE, a byte behind it
-order, in a re-key after KEXINIT: CHANNEL_SUCCESS
-order, in a re-key after KEXINIT: CHANNEL_SUCCESS, empty
-order, in a re-key after KEXINIT: REQUEST_FAILURE, a body
-order, in a re-key before NEWKEYS: CHANNEL_FAILURE
-order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
-order, in a re-key before NEWKEYS: CHANNEL_SUCCESS
-order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
-order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
 request, auth-agent-req, a byte behind it, after a program
-request, auth-agent-req, a byte behind it, to a program
 request, auth-agent-req, after a program
-request, auth-agent-req, before a program
-request, break at a terminal
 request, break, a byte behind it, after a program
-request, break, a byte behind it, before a program
-request, break, a byte behind it, to a program
 request, break, after a program
 request, break, no body, after a program
-request, break, no body, before a program
-request, break, no body, to a program
 request, env, a byte behind it, after a program
-request, env, a byte behind it, to a program
 request, env, no value, after a program
-request, env, no value, to a program
 request, env, not UTF-8, after a program
-request, env, not UTF-8, before a program
 request, env, not accepted, after a program
 request, env, zero at the end, after a program
-request, env, zero at the end, before a program
 request, env, zero inside the name, after a program
-request, env, zero inside the name, before a program
 request, env, zero inside the value, after a program
-request, env, zero inside the value, before a program
-request, env, zero inside the value, to a program
 request, eow, a byte behind it, after a program
-request, eow, a byte behind it, before a program
-request, eow, a byte behind it, to a program
 request, eow, after a program
 request, exec, a byte behind it, after a program
-request, exec, a byte behind it, to a program
 request, exec, empty, after a program
 request, exec, no command, after a program
-request, exec, no command, to a program
 request, exec, not UTF-8, after a program
-request, exec, not UTF-8, before a program
 request, exec, zero at the end, after a program
-request, exec, zero at the end, before a program
 request, exec, zero inside, after a program
-request, exec, zero inside, before a program
 request, exit-status, after a program
 request, name zero at the end, after a program
-request, name zero at the end, before a program
-request, name zero at the end, to a program
 request, name zero inside, after a program
 request, no want_reply, after a program
 request, pty-req, a byte behind it, after a program
-request, pty-req, a byte behind it, to a program
 request, pty-req, empty, after a program
-request, pty-req, empty, to a program
 request, pty-req, no body, after a program
-request, pty-req, no body, to a program
 request, pty-req, no modes, after a program
-request, pty-req, no modes, to a program
 request, pty-req, not UTF-8, after a program
-request, pty-req, not UTF-8, before a program
-request, pty-req, not UTF-8, to a program
 request, pty-req, zero at the end, after a program
-request, pty-req, zero at the end, to a program
 request, pty-req, zero inside, after a program
-request, pty-req, zero inside, before a program
-request, pty-req, zero inside, to a program
 request, shell, a byte behind it, after a program
-request, shell, a byte behind it, to a program
 request, signal, a byte behind it, after a program
-request, signal, a byte behind it, before a program
-request, signal, a byte behind it, to a program
 request, signal, after a program
-request, signal, before a program
 request, signal, no name, after a program
-request, signal, no name, before a program
-request, signal, no name, to a program
 request, signal, not UTF-8, after a program
-request, signal, not UTF-8, before a program
-request, signal, not UTF-8, to a program
-request, signal, to a program
 request, signal, unknown, after a program
-request, signal, unknown, before a program
-request, signal, unknown, to a program
 request, signal, zero inside, after a program
-request, signal, zero inside, before a program
-request, signal, zero inside, to a program
 request, subsystem, a byte behind it, after a program
-request, subsystem, a byte behind it, to a program
 request, subsystem, no name, after a program
-request, subsystem, no name, to a program
 request, subsystem, not UTF-8, after a program
-request, subsystem, not UTF-8, before a program
-request, subsystem, not UTF-8, to a program
 request, subsystem, unknown, after a program
 request, subsystem, zero inside, after a program
-request, subsystem, zero inside, before a program
 request, unknown, after a program
 request, window-change, a byte behind it, after a program
 request, window-change, after a program
-request, window-change, before a program
 request, window-change, no body, after a program
-request, window-change, to a program
 request, x11-req, a byte behind it, after a program
-request, x11-req, a byte behind it, to a program
 request, x11-req, no body, after a program
-request, x11-req, no body, to a program
 request, x11-req, not UTF-8, after a program
-request, x11-req, not UTF-8, before a program
-request, x11-req, not UTF-8, to a program
 request, x11-req, zero inside, after a program
-request, x11-req, zero inside, before a program
-request, x11-req, zero inside, to a program

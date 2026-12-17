@@ -160,6 +160,11 @@ struct Input {
     unread: Mutex<usize>,
     ended: Mutex<bool>,
     changed: Notify,
+    /// What the program is to be killed with.
+    kill: Mutex<Option<Sig>>,
+    killed: Notify,
+    /// Nobody reads its output any more.
+    deaf: Mutex<bool>,
 }
 
 /// What the kernel's pipe to a program holds.
@@ -171,6 +176,7 @@ struct Running {
     reads: bool,
     /// Taken by the program and not granted again yet.
     taken: u32,
+    over: Arc<Mutex<bool>>,
 }
 
 #[derive(Default)]
@@ -191,11 +197,45 @@ impl Account {
     }
 }
 
-/// The words of the shell the probes use.
-async fn program(handle: Handle, channel: ChannelId, command: String, input: Arc<Input>) {
+async fn program(
+    handle: Handle,
+    channel: ChannelId,
+    command: String,
+    input: Arc<Input>,
+    over: Arc<Mutex<bool>>,
+) {
+    let ended = tokio::select! {
+        ended = words(&handle, channel, command, &input) => ended,
+        () = input.killed.notified() => Err(input.kill.lock().unwrap().take().unwrap()),
+    };
+    *over.lock().unwrap() = true;
+    let _ = handle.eof(channel).await;
+    match ended {
+        Ok(status) => {
+            let _ = handle.exit_status_request(channel, status).await;
+        }
+        Err(signal) => {
+            let none = String::new;
+            let _ = handle.exit_signal_request(channel, signal, false, none(), none()).await;
+        }
+    }
+    let _ = handle.end_of_write(channel).await;
+    let _ = handle.close(channel).await;
+}
+
+/// The words of the shell the probes use, and how it ends.
+async fn words(
+    handle: &Handle,
+    channel: ChannelId,
+    command: String,
+    input: &Input,
+) -> Result<u32, Sig> {
     let mut status = 0;
     for part in command.split(';').map(str::trim) {
         let words: Vec<&str> = part.split(' ').collect();
+        if matches!(words[0], "echo" | "printf") && *input.deaf.lock().unwrap() {
+            return Err(Sig::PIPE);
+        }
         match words[0] {
             "sleep" => {
                 tokio::time::sleep(Duration::from_secs_f64(words[1].parse().unwrap())).await;
@@ -209,7 +249,9 @@ async fn program(handle: Handle, channel: ChannelId, command: String, input: Arc
                 }
             }
             "printf" => {
-                let _ = handle.data(channel, words[1].to_owned()).await;
+                let text = words[1].trim_matches('\'');
+                let bytes: Vec<u8> = text.chars().map(|byte| byte as u8).collect();
+                let _ = handle.data(channel, bytes).await;
             }
             "cat" => {
                 while !*input.ended.lock().unwrap() {
@@ -220,10 +262,7 @@ async fn program(handle: Handle, channel: ChannelId, command: String, input: Arc
             _ => {}
         }
     }
-    let _ = handle.eof(channel).await;
-    let _ = handle.exit_status_request(channel, status).await;
-    let _ = handle.end_of_write(channel).await;
-    let _ = handle.close(channel).await;
+    Ok(status)
 }
 
 impl Handler for Account {
@@ -316,10 +355,34 @@ impl Handler for Account {
     async fn channel_open_direct_tcpip(
         &mut self,
         _: Channel<Msg>,
+        host: &str,
+        port: u32,
         _: &str,
-        _: u32,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let refusal = if port > 0xffff || originator_port > 0xffff {
+            crate::ChannelOpenFailure::AdministrativelyProhibited
+        } else {
+            let text = if host.is_ascii() {
+                "Connection refused"
+            } else {
+                "Name or service not known"
+            };
+            crate::ChannelOpenFailure::Other {
+                code: 2,
+                reason: text.to_owned(),
+            }
+        };
+        reply.reject(refusal).await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        _: Channel<Msg>,
         _: &str,
-        _: u32,
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
@@ -373,16 +436,18 @@ impl Handler for Account {
         if self.programs.contains_key(&channel) {
             return session.channel_failure(channel);
         }
-        let command = String::from_utf8_lossy(command).into_owned();
+        // Each byte as the character of its number.
+        let command: String = command.iter().copied().map(char::from).collect();
         let running = Running {
             reads: command.starts_with("cat"),
             ..Running::default()
         };
         let input = running.input.clone();
+        let over = running.over.clone();
         self.programs.insert(channel, running);
         session.grant_window(channel, 1 << 21)?;
         session.channel_success(channel)?;
-        tokio::spawn(program(session.handle(), channel, command, input));
+        tokio::spawn(program(session.handle(), channel, command, input, over));
         Ok(())
     }
 
@@ -395,8 +460,100 @@ impl Handler for Account {
         session.channel_failure(channel)
     }
 
-    async fn signal(&mut self, _: ChannelId, _: Sig, _: &mut Session) -> Result<(), Self::Error> {
-        Ok(())
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: Sig,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // `name2sig`
+        let known = matches!(
+            signal,
+            Sig::HUP | Sig::INT | Sig::KILL | Sig::QUIT | Sig::TERM | Sig::USR1
+        ) || matches!(&signal, Sig::Custom(name) if name == "USR2");
+        match self.programs.get(&channel) {
+            Some(running) if known && !*running.over.lock().unwrap() => {
+                *running.input.kill.lock().unwrap() = Some(signal);
+                running.input.killed.notify_one();
+                session.channel_success(channel)
+            }
+            _ => session.channel_failure(channel),
+        }
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn agent_request(
+        &mut self,
+        _: ChannelId,
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _: bool,
+        _: &str,
+        _: &str,
+        _: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn request_other(
+        &mut self,
+        channel: Option<ChannelId>,
+        name: &[u8],
+        data: &[u8],
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let Some(channel) = channel else {
+            return Ok(false);
+        };
+        Ok(match name {
+            b"env" => data.starts_with(b"\0\0\0\x04LANG"),
+            b"break" => {
+                self.terminals.contains(&channel) && self.programs.contains_key(&channel)
+            }
+            b"eow@openssh.com" => {
+                if let Some(running) = self.programs.get(&channel) {
+                    *running.input.deaf.lock().unwrap() = true;
+                }
+                false
+            }
+            _ => false,
+        })
+    }
+
+    async fn global_request(
+        &mut self,
+        name: &str,
+        _: &[u8],
+        _: &mut Session,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok((name == "no-more-sessions@openssh.com").then(Vec::new))
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        host: &str,
+        port: &mut u32,
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(host.is_ascii() && !(1..1024).contains(port))
     }
 
     async fn data(

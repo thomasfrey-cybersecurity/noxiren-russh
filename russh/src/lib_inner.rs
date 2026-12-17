@@ -502,6 +502,17 @@ impl Display for ChannelId {
     }
 }
 
+/// The program of a channel, as its receive window tells of it: OpenSSH's
+/// sshd opens the window of a session when its program starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Program {
+    /// The window was open from the start, which tells nothing.
+    Unknown,
+    /// The channel was accepted without a window, and has none yet.
+    NotStarted,
+    Started,
+}
+
 /// The parameters of a channel.
 #[derive(Debug)]
 pub(crate) struct ChannelParams {
@@ -528,9 +539,12 @@ pub(crate) struct ChannelParams {
     /// Whether the peer's `SSH_MSG_CHANNEL_CLOSE` arrived while ours is still
     /// to be sent by the application (`server::Config::openssh_connection`).
     peer_close_received: bool,
-    /// Whether a receive window was ever open to the peer: a channel may be
-    /// confirmed without one ([`ChannelOpenHandleInner::accept_with_window`]).
-    window_opened: bool,
+    /// What [`server::Config::openssh_connection`] knows of the program a
+    /// channel runs.
+    program: Program,
+    /// Whether the peer opened it as a session: sshd takes requests for no
+    /// other channel ([`server::Config::openssh_connection`]).
+    session: bool,
     /// What the peer sent past its window in a row
     /// (`server::Config::openssh_connection`).
     window_exceeded: u32,
@@ -632,7 +646,9 @@ impl<M: Send> ChannelOpenHandleInner<M> {
         if let Some(mut pending) = self.inner.take() {
             pending.window_size = window;
             pending.channel_params.sender_window_size = window;
-            pending.channel_params.window_opened = window > 0;
+            if window == 0 {
+                pending.channel_params.program = Program::NotStarted;
+            }
             let _ = self.sender.send((self.make_msg)(pending, Ok(())));
         }
     }

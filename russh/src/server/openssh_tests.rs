@@ -145,12 +145,22 @@ impl Handler for Probe {
         Ok(false)
     }
 
+    async fn inexact_text(
+        &mut self,
+        message: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.record(format!("inexact {message:?}"));
+        Ok(())
+    }
+
     async fn channel_open_refused(
         &mut self,
         channel_type: &[u8],
+        data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.record(format!("refused {channel_type:?}"));
+        self.record(format!("refused {channel_type:?} {data:?}"));
         Ok(())
     }
 
@@ -948,6 +958,17 @@ async fn names_are_read_as_openssh_reads_them() {
     raw.send(&request(0, b"foo\0", true)).await;
     assert_eq!(raw.recv().await, message(FAILURE, &[0]));
     raw.saw("request Some(ChannelId(0)) [102, 111, 111] []").await;
+    raw.saw(&format!("inexact {:?}", request(0, b"foo\0", true))).await;
+
+    // What a typed method gets is not what came.
+    let mut terminal = request(0, b"pty-req", false);
+    encode_string(&mut terminal, b"x\xff\0");
+    for _ in 0..5 {
+        push_u32(&mut terminal, 0);
+    }
+    raw.send(&terminal).await;
+    raw.saw(&format!("inexact {terminal:?}")).await;
+    assert_eq!(raw.events().iter().filter(|event| event.starts_with("inexact")).count(), 2);
 
     let mut global = vec![GLOBAL_REQUEST];
     encode_string(&mut global, b"\xff");
@@ -965,7 +986,7 @@ async fn names_are_read_as_openssh_reads_them() {
     let refusal = raw.recv().await;
     assert_eq!(&refusal[..9], &message(OPEN_FAILURE, &[3, 2])[..]);
     assert_eq!(name_of(&refusal[9..]), b"open failed");
-    raw.saw("refused [255]").await;
+    raw.saw("refused [255] []").await;
 
     let mut env = request(0, b"env", true);
     encode_string(&mut env, b"LANG");

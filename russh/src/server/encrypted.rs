@@ -33,7 +33,8 @@ use crate::keys::PrivateKeyWithHashAlg;
 use crate::keys::key::check_cert_nesting;
 use crate::map_err;
 use crate::parsing::{
-    ChannelOpenConfirmation, ChannelType, OpenChannelMessage, PeerNames, c_string, ensure_end,
+    ChannelOpenConfirmation, ChannelType, OpenChannelMessage, PeerNames, TextReader, c_string,
+    ensure_end,
 };
 use crate::session::InputUse;
 use super::compat::extended_data_after_eof;
@@ -44,7 +45,55 @@ enum Screened {
     Pass,
     /// Ignored, for the channel of this number.
     Ignore(u32),
+    /// A request refused without a look at it, for the channel of this number,
+    /// and whether the client wants a reply.
+    RefuseRequest(u32, bool),
     Refuse(String),
+}
+
+/// The requests sshd looks at only before a session's program starts.
+const BEFORE_A_PROGRAM: [&[u8]; 7] = [
+    b"shell",
+    b"exec",
+    b"pty-req",
+    b"x11-req",
+    b"auth-agent-req@openssh.com",
+    b"subsystem",
+    b"env",
+];
+
+/// How sshd takes a request for an open channel before its program gets it
+/// (`server_input_channel_req` and `session_input_channel_req`). An error is an
+/// end without a message.
+fn screen_request(
+    id: u32,
+    channel: &crate::ChannelParams,
+    name: &[u8],
+    wants_reply: bool,
+    mut r: Decoder<&[u8]>,
+) -> Result<Screened, crate::Error> {
+    if name == b"eow@openssh.com" {
+        ensure_end(&r)?;
+        return Ok(Screened::Pass);
+    }
+    let started = channel.program == crate::Program::Started;
+    if !channel.session || (started && BEFORE_A_PROGRAM.contains(&name)) {
+        return Ok(Screened::RefuseRequest(id, wants_reply));
+    }
+    match name {
+        b"break" => {
+            u32::decode(&mut r)?;
+            ensure_end(&r)?;
+        }
+        // The one request whose defects sshd does not end the connection for.
+        b"signal" => {
+            if TextReader::new(true).bytes(&mut r).is_err() || ensure_end(&r).is_err() {
+                return Ok(Screened::RefuseRequest(id, wants_reply));
+            }
+        }
+        _ => {}
+    }
+    Ok(Screened::Pass)
 }
 
 /// The string `r` reads next, as a part of `packet`, whose tail `r` reads.
@@ -66,6 +115,12 @@ fn read_text<'a>(
 ) -> Result<&'a [u8], crate::Error> {
     let text = read_string(packet, r)?;
     if as_openssh { c_string(text) } else { Ok(text) }
+}
+
+/// What `r` has not read yet of `message`, whose tail it reads.
+fn rest_of<'a>(message: &'a [u8], r: &Decoder<&[u8]>) -> &'a [u8] {
+    let read = message.len().saturating_sub(r.remaining_len());
+    message.get(read..).unwrap_or_default()
 }
 
 /// Split a big-endian `u32` off `body`.
@@ -432,7 +487,7 @@ impl Session {
                 map_err!(self.finish_authentication())?;
                 // `openssh_connection` left this state when it sent the
                 // success (`Session::flush`).
-                self.server_read_authenticated(handler, *msg, &mut r).await
+                self.read_authenticated(handler, buf, *msg, &mut r).await
             }
             (EncryptedState::Authenticated, Some((msg, r))) => {
                 if self.common.config.openssh_connection {
@@ -440,6 +495,22 @@ impl Session {
                         Screened::Pass => {}
                         Screened::Ignore(channel) => {
                             return handler.channel_message_ignored(channel, buf, self).await;
+                        }
+                        Screened::RefuseRequest(channel, wants_reply) => {
+                            handler
+                                .channel_message_ignored(channel, buf, self)
+                                .await?;
+                            if let Some(ref mut enc) = self.common.encrypted
+                                && let Some(channel) = enc.channels.get(&ChannelId(channel))
+                                && wants_reply
+                                && !channel.local_close_sent
+                            {
+                                push_packet!(enc.write, {
+                                    enc.write.push(msg::CHANNEL_FAILURE);
+                                    map_err!(channel.recipient_channel.encode(&mut enc.write))?;
+                                });
+                            }
+                            return Ok(());
                         }
                         Screened::Refuse(text) => {
                             return self.refuse_connection(handler, &text).await;
@@ -460,7 +531,7 @@ impl Session {
                     }
                 }
                 let mut r = map_err!(Decoder::new(r))?;
-                self.server_read_authenticated(handler, *msg, &mut r).await
+                self.read_authenticated(handler, buf, *msg, &mut r).await
             }
             _ => {
                 debug!("unexpected message before authentication: {:?}", buf.first());
@@ -3916,11 +3987,11 @@ impl Session {
         if msg == msg::CHANNEL_REQUEST {
             let (id, rest) = split_u32(body).ok_or(Error::Inconsistent)?;
             let mut r = Decoder::new(rest)?;
-            crate::parsing::decode_name(&mut r)?;
-            u8::decode(&mut r)?;
+            let name = crate::parsing::decode_name(&mut r)?;
+            let wants_reply = u8::decode(&mut r)? != 0;
             return Ok(match channel_of(id) {
                 Some(channel) if channel.local_close_sent => Screened::Ignore(id),
-                Some(_) => Screened::Pass,
+                Some(channel) => return screen_request(id, channel, &name, wants_reply, r),
                 None if reserved(id) => Screened::Ignore(id),
                 None => Screened::Refuse(format!(
                     "server_input_channel_req: unknown channel {}",
@@ -3961,23 +4032,65 @@ impl Session {
                 }
                 _ => invalid(),
             },
+            msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA
+                if channel.program == crate::Program::NotStarted =>
+            {
+                Ok(Screened::Ignore(id))
+            }
+            msg::CHANNEL_EXTENDED_DATA
+                if channel.peer_eof_received
+                    && !extended_data_after_eof(&self.common.remote_sshid) =>
+            {
+                Ok(Screened::Refuse(format!(
+                    "Received extended_data after EOF on channel {id}."
+                )))
+            }
+            msg::CHANNEL_EXTENDED_DATA if split_u32(rest).is_none() => invalid(),
+            // sshd's sessions read no extended data from a client.
+            msg::CHANNEL_EXTENDED_DATA if self.common.config.manual_window => {
+                Ok(Screened::Ignore(id))
+            }
             msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA | msg::CHANNEL_EOF
                 if channel.local_close_sent || channel.peer_close_received =>
             {
+                if msg == msg::CHANNEL_DATA {
+                    let mut r = Decoder::new(rest)?;
+                    r.drain_prefixed()?;
+                    ensure_end(&r)?;
+                }
                 Ok(Screened::Ignore(id))
             }
             _ => Ok(Screened::Pass),
         }
     }
 
-    async fn server_read_authenticated<H: Handler + Send, R: Reader>(
+    async fn read_authenticated<H: Handler + Send>(
         &mut self,
         handler: &mut H,
+        message: &[u8],
         msg: u8,
-        r: &mut Decoder<R>,
+        r: &mut Decoder<&[u8]>,
     ) -> Result<(), H::Error> {
+        let mut texts = TextReader::new(self.common.config.openssh_connection);
+        self.handle_authenticated(handler, message, msg, r, &mut texts)
+            .await?;
+        if texts.changed {
+            handler.inexact_text(message, self).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_authenticated<H: Handler + Send>(
+        &mut self,
+        handler: &mut H,
+        message: &[u8],
+        msg: u8,
+        r: &mut Decoder<&[u8]>,
+        texts: &mut TextReader,
+    ) -> Result<(), H::Error> {
+        let openssh = self.common.config.openssh_connection;
         match msg {
-            msg::CHANNEL_OPEN => self.server_handle_channel_open(handler, r).await,
+            msg::CHANNEL_OPEN => self.server_handle_channel_open(handler, message, r, texts).await,
             msg::CHANNEL_CLOSE => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
@@ -4037,16 +4150,13 @@ impl Session {
 
                 #[allow(clippy::collapsible_if)]
                 let mut taken = InputUse::Deliver;
-                let ext_after_eof = extended_data_after_eof(&self.common.remote_sshid);
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
                     if self.common.config.manual_window && self.common.config.openssh_connection {
                         taken = enc.take_input_openssh(
                             channel_num,
                             data.len(),
-                            ext.is_some(),
                             self.common.config.window_size,
-                            ext_after_eof,
                         );
                     } else if self.common.config.manual_window {
                         enc.consume_window(channel_num, data.len());
@@ -4061,19 +4171,9 @@ impl Session {
                     InputUse::Deliver => {}
                     InputUse::Drop => {
                         self.flush()?;
-                        let mut message = vec![msg];
-                        map_err!(channel_num.encode(&mut message))?;
-                        if let Some(ext) = ext {
-                            map_err!(ext.encode(&mut message))?;
-                        }
-                        map_err!(data.encode(&mut message))?;
                         return handler
-                            .channel_message_ignored(channel_num.0, &message, self)
+                            .channel_message_ignored(channel_num.0, message, self)
                             .await;
-                    }
-                    InputUse::Refuse if ext.is_some() => {
-                        let text = format!("Received extended_data after EOF on channel {channel_num}.");
-                        return self.refuse_connection(handler, &text).await;
                     }
                     InputUse::Refuse => {
                         let text = format!("channel {channel_num}: peer ignored channel window");
@@ -4179,7 +4279,7 @@ impl Session {
 
             msg::CHANNEL_REQUEST => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
-                let raw_type = crate::parsing::decode_name(r)?;
+                let raw_type = texts.name(r)?;
                 let req_type = crate::parsing::name_text(&raw_type);
                 let wants_reply = map_err!(u8::decode(r))?;
                 if let Some(ref mut enc) = self.common.encrypted
@@ -4194,7 +4294,7 @@ impl Session {
                 }
                 match req_type.as_ref() {
                     "pty-req" => {
-                        let term = map_err!(String::decode(r))?;
+                        let term = texts.text(r)?;
                         let col_width = map_err!(u32::decode(r))?;
                         let row_height = map_err!(u32::decode(r))?;
                         let pix_width = map_err!(u32::decode(r))?;
@@ -4238,8 +4338,8 @@ impl Session {
                     }
                     "x11-req" => {
                         let single_connection = map_err!(u8::decode(r))? != 0;
-                        let x11_auth_protocol = map_err!(String::decode(r))?;
-                        let x11_auth_cookie = map_err!(String::decode(r))?;
+                        let x11_auth_protocol = texts.text(r)?;
+                        let x11_auth_cookie = texts.text(r)?;
                         let x11_screen_number = map_err!(u32::decode(r))?;
                         map_err!(ensure_end(r))?;
 
@@ -4267,18 +4367,18 @@ impl Session {
                             .await
                     }
                     "env" => {
-                        let env_variable = map_err!(Bytes::decode(r))?;
-                        let env_value = map_err!(Bytes::decode(r))?;
+                        let data = rest_of(message, r);
+                        let env_variable = texts.bytes(r)?;
+                        let env_value = texts.bytes(r)?;
                         map_err!(ensure_end(r))?;
                         let (Ok(env_variable), Ok(env_value)) = (
                             String::from_utf8(env_variable.to_vec()),
                             String::from_utf8(env_value.to_vec()),
                         ) else {
-                            let mut data = Vec::new();
-                            map_err!(env_variable.as_ref().encode(&mut data))?;
-                            map_err!(env_value.as_ref().encode(&mut data))?;
+                            // The data is all that came.
+                            texts.changed = false;
                             return self
-                                .answer_other_request(handler, Some(channel_num), b"env", &data)
+                                .answer_other_request(handler, Some(channel_num), b"env", data)
                                 .await;
                         };
 
@@ -4325,7 +4425,7 @@ impl Session {
                         Ok(())
                     }
                     "exec" => {
-                        let req = map_err!(Bytes::decode(r))?;
+                        let req = texts.bytes(r)?;
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
                             let _ = chan
@@ -4339,7 +4439,7 @@ impl Session {
                         handler.exec_request(channel_num, &req, self).await
                     }
                     "subsystem" => {
-                        let name = map_err!(String::decode(r))?;
+                        let name = texts.text(r)?;
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
@@ -4384,7 +4484,7 @@ impl Session {
                             .await
                     }
                     "signal" => {
-                        let signal = Sig::from_name(&map_err!(String::decode(r))?);
+                        let signal = Sig::from_name(&texts.text(r)?);
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
                             chan.send(ChannelMsg::Signal {
@@ -4398,22 +4498,34 @@ impl Session {
                     }
                     x => {
                         debug!("unknown channel request {x}");
-                        let mut data = vec![0; r.remaining_len()];
-                        map_err!(r.read(&mut data))?;
-                        self.answer_other_request(handler, Some(channel_num), &raw_type, &data)
+                        let data = rest_of(message, r);
+                        self.answer_other_request(handler, Some(channel_num), &raw_type, data)
                             .await
                     }
                 }
             }
             msg::GLOBAL_REQUEST => {
-                let raw_type = crate::parsing::decode_name(r)?;
+                let raw_type = texts.name(r)?;
                 let req_type = crate::parsing::name_text(&raw_type).into_owned();
                 self.common.wants_reply = map_err!(u8::decode(r))? != 0;
+                let body = rest_of(message, r);
+                // sshd does not look behind what it reads of a request.
+                let ends = |r: &Decoder<&[u8]>| if openssh { Ok(()) } else { ensure_end(r) };
                 match req_type.as_str() {
                     "tcpip-forward" => {
-                        let address = map_err!(String::decode(r))?;
+                        let address = texts.text(r)?;
                         let port = map_err!(u32::decode(r))?;
-                        map_err!(ensure_end(r))?;
+                        ends(r)?;
+                        if openssh && (port > i32::MAX.unsigned_abs() || (port == 0 && !self.common.wants_reply)) {
+                            // sshd refuses these whatever it allows.
+                            if handler.request_other(None, &raw_type, body, self).await? {
+                                self.request_success();
+                            } else {
+                                self.debug(false, "Server has disabled port forwarding.", "")?;
+                                self.request_failure();
+                            }
+                            return Ok(());
+                        }
                         debug!("handler.tcpip_forward {address:?} {port:?}");
                         let mut returned_port = port;
                         let result = handler
@@ -4437,9 +4549,9 @@ impl Session {
                         Ok(())
                     }
                     "cancel-tcpip-forward" => {
-                        let address = map_err!(String::decode(r))?;
+                        let address = texts.text(r)?;
                         let port = map_err!(u32::decode(r))?;
-                        map_err!(ensure_end(r))?;
+                        ends(r)?;
                         debug!("handler.cancel_tcpip_forward {address:?} {port:?}");
                         let result = handler.cancel_tcpip_forward(&address, port, self).await?;
                         if result {
@@ -4450,8 +4562,8 @@ impl Session {
                         Ok(())
                     }
                     "streamlocal-forward@openssh.com" => {
-                        let server_socket_path = map_err!(String::decode(r))?;
-                        map_err!(ensure_end(r))?;
+                        let server_socket_path = texts.text(r)?;
+                        ends(r)?;
                         debug!("handler.streamlocal_forward {server_socket_path:?}");
                         let result = handler
                             .streamlocal_forward(&server_socket_path, self)
@@ -4464,8 +4576,8 @@ impl Session {
                         Ok(())
                     }
                     "cancel-streamlocal-forward@openssh.com" => {
-                        let socket_path = map_err!(String::decode(r))?;
-                        map_err!(ensure_end(r))?;
+                        let socket_path = texts.text(r)?;
+                        ends(r)?;
                         debug!("handler.cancel_streamlocal_forward {socket_path:?}");
                         let result = handler
                             .cancel_streamlocal_forward(&socket_path, self)
@@ -4549,9 +4661,7 @@ impl Session {
                         Ok(())
                     }
                     _ if std::str::from_utf8(&raw_type).is_err() => {
-                        let mut data = vec![0; r.remaining_len()];
-                        map_err!(r.read(&mut data))?;
-                        if handler.request_other(None, &raw_type, &data, self).await? {
+                        if handler.request_other(None, &raw_type, body, self).await? {
                             self.request_success();
                         } else {
                             self.request_failure();
@@ -4559,10 +4669,8 @@ impl Session {
                         Ok(())
                     }
                     _ => {
-                        let mut data = vec![0; r.remaining_len()];
-                        map_err!(r.read(&mut data))?;
                         debug!("handler.global_request {req_type:?}");
-                        match handler.global_request(&req_type, &data, self).await? {
+                        match handler.global_request(&req_type, body, self).await? {
                             Some(reply) => {
                                 if self.common.wants_reply
                                     && let Some(ref mut enc) = self.common.encrypted
@@ -4608,8 +4716,11 @@ impl Session {
 
                 Ok(())
             }
+            // Answers to a keepalive, as sshd takes them all.
+            msg::CHANNEL_SUCCESS | msg::CHANNEL_FAILURE if openssh => Ok(()),
             msg::REQUEST_SUCCESS => {
                 trace!("Global Request Success");
+                let ensure_end = |r: &Decoder<&[u8]>| if openssh { Ok(()) } else { ensure_end(r) };
                 match self.open_global_requests.pop_front() {
                     Some(GlobalRequestResponse::Keepalive) => {
                         map_err!(ensure_end(r))?;
@@ -4655,7 +4766,9 @@ impl Session {
             }
             msg::REQUEST_FAILURE => {
                 trace!("global request failure");
-                map_err!(ensure_end(r))?;
+                if !openssh {
+                    map_err!(ensure_end(r))?;
+                }
                 match self.open_global_requests.pop_front() {
                     Some(GlobalRequestResponse::Keepalive) => {
                         // ignore keepalives
@@ -4709,14 +4822,16 @@ impl Session {
         Ok(reply)
     }
 
-    async fn server_handle_channel_open<H: Handler + Send, R: Reader>(
+    async fn server_handle_channel_open<H: Handler + Send>(
         &mut self,
         handler: &mut H,
-        r: &mut Decoder<R>,
+        message: &[u8],
+        r: &mut Decoder<&[u8]>,
+        texts: &mut TextReader,
     ) -> Result<(), H::Error> {
         let openssh = self.common.config.openssh_connection;
         let msg = if openssh {
-            OpenChannelMessage::parse_any_packet_size(r)?
+            OpenChannelMessage::parse_with(r, texts)?
         } else {
             OpenChannelMessage::parse(r)?
         };
@@ -4747,7 +4862,8 @@ impl Session {
             pending_exit: Vec::new(),
             local_close_sent: false,
             peer_close_received: false,
-            window_opened: true,
+            program: crate::Program::Unknown,
+session: matches!(msg.typ, ChannelType::Session),
             window_exceeded: 0,
             peer_eof_received: false,
             takes_no_packets: openssh && msg.recipient_maximum_packet_size == 0,
@@ -4778,7 +4894,7 @@ impl Session {
         if openssh {
             self.reserved_channels.insert(sender_channel);
         }
-        self.dispatch_channel_open(handler, r, &msg, channel, reply)
+        self.dispatch_channel_open(handler, message, r, &msg, channel, reply)
             .await?;
         if openssh && !self.common.disconnected {
             // An answer the handler gave at once comes before the client's
@@ -4811,10 +4927,11 @@ impl Session {
         Ok(())
     }
 
-    async fn dispatch_channel_open<H: Handler + Send, R: Reader>(
+    async fn dispatch_channel_open<H: Handler + Send>(
         &mut self,
         handler: &mut H,
-        r: &mut Decoder<R>,
+        message: &[u8],
+        r: &mut Decoder<&[u8]>,
         msg: &OpenChannelMessage,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
@@ -4866,13 +4983,19 @@ impl Session {
             // sends it; written here as well, the handle's drop would send
             // a second, on which an OpenSSH client disconnects.
             ChannelType::ForwardedStreamLocal(_) | ChannelType::AgentForward => {
-                handler.channel_open_refused(&msg.raw_type, self).await?;
+                let data = rest_of(message, r);
+                handler
+                    .channel_open_refused(&msg.raw_type, data, self)
+                    .await?;
                 reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 Ok(())
             }
             ChannelType::Unknown { typ } => {
                 debug!("unknown channel type: {typ}");
-                handler.channel_open_refused(&msg.raw_type, self).await?;
+                let data = rest_of(message, r);
+                handler
+                    .channel_open_refused(&msg.raw_type, data, self)
+                    .await?;
                 if typ == "tun@openssh.com" {
                     // `server_request_tun` with `PermitTunnel no`, the
                     // default: a debug message before the refusal, and an

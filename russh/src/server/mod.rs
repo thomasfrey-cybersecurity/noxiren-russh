@@ -181,6 +181,12 @@ pub struct Config {
     ///   method, before it returns: whatever comes for the channel before the
     ///   answer is ignored. sshd ignores data for a channel still connecting,
     ///   but refuses requests and takes window adjustments and closes;
+    /// - a channel type or a request sshd does not know, or takes no
+    ///   more since the session's program started (its window was opened after
+    ///   [`ChannelOpenHandle::accept_with_window`]), is refused without
+    ///   a look at what is in it ([`Handler::channel_open_refused`],
+    ///   [`Handler::request_other`], [`Handler::channel_message_ignored`]);
+    /// - texts are C strings of any bytes ([`Handler::inexact_text`]);
     /// - a message for a channel that does not exist, or that cannot be
     ///   parsed, ends the connection with sshd's text
     ///   ([`Handler::protocol_error`]);
@@ -1166,6 +1172,10 @@ pub trait Handler: Sized {
     /// global request whose name is not UTF-8 (the others reach
     /// [`Handler::global_request`]).
     ///
+    /// With [`Config::openssh_connection`] also for a `tcpip-forward` request
+    /// that sshd refuses whatever it allows: for a port above 2147483647, or
+    /// for any port without wanting a reply.
+    ///
     /// `name` is the request's name as it came, and `data` the
     /// request-specific data that follows the want-reply flag. Return whether
     /// the request succeeded; russh replies if the client wants it. The
@@ -1182,11 +1192,15 @@ pub trait Handler: Sized {
     }
 
     /// Called when the client opens a channel of a type that russh refuses
-    /// itself, before it does. `channel_type` is the type as it came.
+    /// itself, before it does: one it does not know and one only a server
+    /// opens, with [`Config::openssh_connection`] every one sshd does not
+    /// know. `channel_type` is the type as it came and `data` what follows the
+    /// maximum packet size.
     #[allow(unused_variables)]
     fn channel_open_refused(
         &mut self,
         channel_type: &[u8],
+        data: &[u8],
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
@@ -1225,10 +1239,28 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
+    /// Called after the handler method of a message with a text that is not
+    /// exactly what came: [`Config::openssh_connection`] reads texts as sshd, as C
+    /// strings of any bytes. A NUL at the end of one is dropped, and what is
+    /// not UTF-8 is U+FFFD in a `&str`. `message` is the whole message as it
+    /// came, its type first.
+    #[allow(unused_variables)]
+    fn inexact_text(
+        &mut self,
+        message: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Called for a message [`Config::openssh_connection`] lets pass without
     /// effect, as sshd does: a message for a channel the application closed
     /// or has not answered the open of, a window adjustment for a channel
-    /// that does not exist, and channel data sshd drops. `channel` is the
+    /// that does not exist, and channel data sshd drops. It is also called for
+    /// a channel request that sshd refuses without a look at it, before it is
+    /// refused: one that starts or prepares a program where one was started
+    /// already, a malformed `signal`, and any for a channel that is no
+    /// session. `channel` is the
     /// number the message names and `message` the whole message as it came,
     /// its type first.
     #[allow(unused_variables)]
