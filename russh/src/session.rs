@@ -67,11 +67,21 @@ pub(crate) struct Encrypted {
     pub output_limit: usize,
 }
 
-/// How many bytes of connection layer messages a session holds during a key
-/// exchange, which lets none of them out. A peer gets there only with
-/// requests it sent before it saw our KEXINIT, or with one it leaves
-/// unanswered.
+/// How many bytes of connection layer messages, as they go on the wire, a
+/// session holds during a key exchange, which lets none of them out. A peer
+/// gets there only with requests it sent before it saw our KEXINIT, or with
+/// one it leaves unanswered.
 const MAX_HELD_REPLIES: usize = 256 * 1024;
+
+/// The most bytes a message of `len` bytes takes up on the wire, with any of
+/// the ciphers and compressions: the key it goes out with may not be known
+/// yet.
+fn sealed_at_most(len: usize) -> usize {
+    // What deflate cannot compress grows by an eighth and a few bytes.
+    let compressed = len.saturating_add(len / 8).saturating_add(16);
+    // Both lengths, padding to a block of 16 bytes, a tag of SHA-512.
+    compressed.saturating_add(4 + 1 + 19 + 64)
+}
 
 /// The output a server holds to be written before it takes more from its
 /// channels: OpenSSH's sshd polls its channels only while less than 128 KiB
@@ -1121,9 +1131,24 @@ impl Encrypted {
         Ok(())
     }
 
+    /// The most bytes the messages waiting in `write` take up once sealed.
+    fn waiting_sealed(&self) -> usize {
+        let mut waiting = self.write.get(self.write_cursor..).unwrap_or_default();
+        let mut sealed = 0usize;
+        while let Some((len, rest)) = waiting.split_first_chunk() {
+            let len = u32::from_be_bytes(*len) as usize;
+            sealed = sealed.saturating_add(sealed_at_most(len));
+            waiting = rest.get(len..).unwrap_or_default();
+        }
+        sealed
+    }
+
     /// Seal the messages waiting in `write`, which must not happen during a
     /// key exchange: `write` holds connection layer messages.
     pub(crate) fn seal_waiting(&mut self, writer: &mut PacketWriter) -> Result<(), crate::Error> {
+        if self.write_cursor < self.write.len() {
+            writer.buffer().buffer.reserve(self.waiting_sealed());
+        }
         while self.write_cursor < self.write.len() {
             // Read a single packet, encrypt and send it.
             #[allow(clippy::indexing_slicing)] // length checked
@@ -1154,7 +1179,7 @@ impl Encrypted {
             // Only transport-layer messages may go out between KEXINIT and
             // NEWKEYS (RFC 4253 s7.1); `write` holds connection-layer ones.
             // The post-kex flush drains them.
-            if self.write.len() > MAX_HELD_REPLIES {
+            if self.waiting_sealed() > MAX_HELD_REPLIES {
                 return Err(crate::Error::Pending);
             }
             return Ok(false);
@@ -1988,6 +2013,68 @@ mod tests {
             cipher.make_sealing_key(&key, &nonce, &[], *mac),
             crate::compression::Compress::None,
         )
+    }
+
+    /// A writer of each cipher, with the largest tag, that compresses or does
+    /// not.
+    fn all_writers() -> Vec<PacketWriter> {
+        let mut writers = Vec::new();
+        for cipher in crate::cipher::CIPHERS.values() {
+            for mac in [mac::HMAC_SHA512, mac::HMAC_SHA512_ETM] {
+                let mac = &mac::MACS[&mac];
+                let mut compressions = vec![crate::compression::Compression::None];
+                #[cfg(feature = "flate2")]
+                compressions.push(crate::compression::Compression::Zlib);
+                for (compression, as_openssh) in
+                    compressions.iter().flat_map(|c| [(c, false), (c, true)])
+                {
+                    let key = vec![7; cipher.key_len()];
+                    let nonce = vec![7; cipher.nonce_len()];
+                    let mac_key = vec![7; mac.key_len()];
+                    let key = cipher.make_sealing_key(&key, &nonce, &mac_key, *mac);
+                    let mut writer = PacketWriter::new(key, crate::compression::Compress::None);
+                    writer.as_openssh = as_openssh;
+                    writer.start_compression(compression);
+                    writers.push(writer);
+                }
+            }
+        }
+        writers
+    }
+
+    #[test]
+    fn no_message_is_larger_on_the_wire_than_counted() {
+        for mut writer in all_writers() {
+            for len in (1..80).chain([1000, 33_000, 70_000]) {
+                let mut message = vec![0; len];
+                rand::Rng::fill_bytes(&mut rand::rng(), &mut message);
+                let before = writer.buffered();
+                writer.packet_raw(&message).unwrap();
+                let sealed = writer.buffered() - before;
+                assert!(sealed <= super::sealed_at_most(len), "{len} {sealed}");
+            }
+        }
+    }
+
+    /// A refusal has one byte and takes up to 84 on the wire: the replies
+    /// held during a key exchange are limited by what they take up once the
+    /// exchange is done.
+    #[test]
+    fn the_replies_held_in_a_key_exchange_are_bounded_on_the_wire() {
+        for mut writer in all_writers() {
+            let mut encrypted = test_encrypted();
+            let mut held = 0;
+            while encrypted.flush(&Limits::default(), &mut writer, true).is_ok() {
+                push_packet!(encrypted.write, encrypted.write.push(msg::REQUEST_FAILURE));
+                held += 1;
+            }
+            assert!(held > 2000, "{held}");
+            encrypted.seal_waiting(&mut writer).unwrap();
+            let bound = super::MAX_HELD_REPLIES + super::sealed_at_most(1);
+            assert!(writer.buffered() <= bound, "{}", writer.buffered());
+            let capacity = writer.buffer().buffer.capacity();
+            assert!(capacity <= bound, "{capacity}");
+        }
     }
 
     /// The limit on the output held counts what goes on the wire, also

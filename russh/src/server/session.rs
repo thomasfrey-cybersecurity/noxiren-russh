@@ -2915,7 +2915,7 @@ pub(crate) mod tests {
             }
             let ended = event_loop.await.unwrap();
             assert!(matches!(ended, Err(crate::Error::Pending)), "{ended:?}");
-            assert!(sent > 64 * 1024, "{sent}");
+            assert!(sent > 2000 * packet.len().min(16), "{sent}");
         }
     }
 
