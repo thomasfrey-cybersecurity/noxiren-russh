@@ -867,6 +867,66 @@ async fn output_is_for_the_channel_of_its_time() {
     }
 }
 
+/// Data written behind the acceptance of a channel finds the channel, also
+/// when another thread queues both while the session looks for messages.
+#[test]
+fn output_behind_an_acceptance_is_not_lost() {
+    struct Passes(Option<(ChannelId, ChannelOpenHandle)>);
+
+    impl Handler for Passes {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0 = Some((channel.id(), reply));
+            Ok(())
+        }
+    }
+
+    let mut session = authenticated_session();
+    let handle = session.handle();
+    let (opened, accepts) = std::sync::mpsc::channel::<(ChannelId, ChannelOpenHandle)>();
+    let (wrote, written) = std::sync::mpsc::channel();
+    let accepting = std::thread::spawn(move || {
+        for (id, reply) in accepts {
+            futures::executor::block_on(async {
+                reply.accept().await;
+                handle.data(id, "x").await.unwrap();
+            });
+            wrote.send(()).unwrap();
+        }
+    });
+    let mut lost = 0;
+    for number in 0..100_000 {
+        let mut open = vec![OPEN];
+        encode_string(&mut open, b"session");
+        for value in [number, 0, 32768] {
+            push_u32(&mut open, value);
+        }
+        let mut handler = Passes(None);
+        let mut open = incoming(open);
+        let opening = reply(&mut session, &mut handler, &mut open);
+        futures::executor::block_on(opening).unwrap();
+        let (id, reply) = handler.0.unwrap();
+        opened.send((id, reply)).unwrap();
+        while written.try_recv().is_err() {
+            session.take_queued().unwrap();
+        }
+        session.take_queued().unwrap();
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channel = enc.channels.remove(&id).unwrap();
+        lost += usize::from(!channel.has_pending_data());
+        enc.write.clear();
+    }
+    drop(opened);
+    accepting.join().unwrap();
+    assert_eq!(lost, 0);
+}
+
 /// The packet of `payload` as the session takes it.
 fn incoming(payload: Vec<u8>) -> IncomingSshPacket {
     IncomingSshPacket {

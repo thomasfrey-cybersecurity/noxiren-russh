@@ -1104,18 +1104,8 @@ impl Session {
                     }
                 }
                 msg = self.receiver.recv(), if self.takes_messages() => {
-                    // Channel open replies must be dispatched before any
-                    // channel traffic queued after them: `msg` may be data for
-                    // a channel whose confirmation is still sitting in the
-                    // priority queue, and dispatching that data first would
-                    // silently drop it (the channel is only registered when
-                    // its open reply is processed).
-                    while let Ok(reply) = self.priority_receiver.try_recv() {
-                        self.dispatch_msg(reply)?;
-                    }
-                    self.passed_one();
                     match msg {
-                        Some(msg) => self.dispatch_msg(msg)?,
+                        Some(msg) => self.dispatch_queued(msg)?,
                         None => {
                             debug!("self.receiver: received None");
                         }
@@ -1209,7 +1199,7 @@ impl Session {
     /// client input (Ctrl+C, resize). Messages stay in the bounded receiver
     /// once too much output waits (`takes_messages`); the network is still
     /// read, so a window adjustment can release the queued data.
-    fn take_queued(&mut self) -> Result<(), Error> {
+    pub(super) fn take_queued(&mut self) -> Result<(), Error> {
         const MAX_MESSAGES_PER_BATCH: usize = 64;
 
         for _ in 0..MAX_MESSAGES_PER_BATCH {
@@ -1218,19 +1208,30 @@ impl Session {
             }
             // Only Empty/Disconnected end the drain; both mean "nothing
             // more to hand off right now", so treat them the same.
-            let msg = match self.priority_receiver.try_recv() {
-                Ok(msg) => msg,
+            match self.priority_receiver.try_recv() {
+                Ok(msg) => self.dispatch_msg(msg)?,
                 Err(_) => match self.receiver.try_recv() {
-                    Ok(msg) => {
-                        self.passed_one();
-                        msg
-                    }
+                    Ok(msg) => self.dispatch_queued(msg)?,
                     Err(_) => break,
                 },
-            };
-            self.dispatch_msg(msg)?;
+            }
         }
         Ok(())
+    }
+
+    /// Dispatch `msg`, taken from the queue of the channels.
+    ///
+    /// Channel open replies must be dispatched before any channel traffic
+    /// queued after them: `msg` may be data for a channel whose confirmation
+    /// has come to the priority queue only now, and dispatching that data
+    /// first would silently drop it (the channel is only registered when its
+    /// open reply is processed).
+    fn dispatch_queued(&mut self, msg: Msg) -> Result<(), Error> {
+        while let Ok(reply) = self.priority_receiver.try_recv() {
+            self.dispatch_msg(reply)?;
+        }
+        self.passed_one();
+        self.dispatch_msg(msg)
     }
 
     /// Whether the messages the client sent at once are handled before any
