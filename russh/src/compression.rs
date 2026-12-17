@@ -82,12 +82,23 @@ impl Compression {
     }
 
     pub fn init_compress(&self, comp: &mut Compress) {
+        self.init_compress_at(comp, flate2::Compression::fast())
+    }
+
+    /// As OpenSSH compresses. The level shows in the first two bytes of the
+    /// stream, 78 9c, and in the size of what is compressed. It takes several
+    /// times the work of the fastest one.
+    pub(crate) fn init_compress_as_openssh(&self, comp: &mut Compress) {
+        self.init_compress_at(comp, flate2::Compression::new(6))
+    }
+
+    fn init_compress_at(&self, comp: &mut Compress, level: flate2::Compression) {
         match *self {
             Compression::Zlib | Compression::ZlibOpenSSH => {
                 if let Compress::Zlib(ref mut c) = *comp {
                     c.reset()
                 } else {
-                    *comp = Compress::Zlib(flate2::Compress::new(flate2::Compression::fast(), true))
+                    *comp = Compress::Zlib(flate2::Compress::new(level, true))
                 }
             }
             Compression::None => {
@@ -141,6 +152,8 @@ impl Compression {
     }
 
     pub fn init_compress(&self, _: &mut Compress) {}
+
+    pub(crate) fn init_compress_as_openssh(&self, _: &mut Compress) {}
 
     pub fn init_decompress(&self, _: &mut Decompress) {}
 }

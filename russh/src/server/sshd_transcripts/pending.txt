@@ -42,7 +42,6 @@ channel, output gathers behind a small window
 channel, packets of 0
 channel, packets of 0 and a program that goes on
 channel, two programs, one behind a shut window
-compressed, from the login on
 compressed, large messages
 global, cancel, a byte behind it
 global, cancel, host not UTF-8
@@ -82,7 +81,6 @@ order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS
 order, in a re-key before NEWKEYS: CHANNEL_SUCCESS, empty
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
-re-key, to zlib
 request, auth-agent-req, a byte behind it, after a program
 request, auth-agent-req, a byte behind it, to a program
 request, auth-agent-req, after a program

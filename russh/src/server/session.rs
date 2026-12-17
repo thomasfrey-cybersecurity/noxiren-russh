@@ -1290,8 +1290,9 @@ impl Session {
             return Ok(());
         }
         if enc.server_compression.is_deferred() {
-            enc.server_compression
-                .init_compress(self.common.packet_writer.compress());
+            self.common
+                .packet_writer
+                .start_compression(&enc.server_compression);
         }
         enc.state = EncryptedState::Authenticated;
         self.announce_host_keys()
@@ -2281,7 +2282,7 @@ pub(crate) mod tests {
             EncryptedState::Authenticated
         ));
         assert!(matches!(
-            session.common.packet_writer.compress(),
+            &mut session.common.packet_writer.compress,
             Compress::Zlib(_)
         ));
     }
@@ -2308,7 +2309,7 @@ pub(crate) mod tests {
             EncryptedState::InitCompression
         ));
         assert!(matches!(
-            session.common.packet_writer.compress(),
+            &mut session.common.packet_writer.compress,
             Compress::None
         ));
         assert_eq!(session.rekey_time_remaining(), Some(Duration::ZERO));
@@ -2322,7 +2323,7 @@ pub(crate) mod tests {
             EncryptedState::Authenticated
         ));
         assert!(matches!(
-            session.common.packet_writer.compress(),
+            &mut session.common.packet_writer.compress,
             Compress::Zlib(_)
         ));
     }
@@ -2382,7 +2383,7 @@ pub(crate) mod tests {
     /// Whether the output and the input of a session are compressed.
     fn compressed(session: &mut Session) -> (bool, bool) {
         (
-            matches!(session.common.packet_writer.compress(), Compress::Zlib(_)),
+            matches!(&mut session.common.packet_writer.compress, Compress::Zlib(_)),
             session
                 .common
                 .encrypted

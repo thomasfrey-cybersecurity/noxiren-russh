@@ -1584,8 +1584,9 @@ impl Session {
                 && let EncryptedState::InitCompression = enc.state
             {
                 if enc.client_compression.is_deferred() {
-                    enc.client_compression
-                        .init_compress(self.common.packet_writer.compress());
+                    self.common
+                        .packet_writer
+                        .start_compression(&enc.client_compression);
                 }
                 enc.state = EncryptedState::Authenticated;
             }

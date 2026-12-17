@@ -318,9 +318,8 @@ impl<C> CommonSession<C> {
                 Role::Server => enc.server_compression = output.clone(),
             }
         }
-        output
-            .started(authenticated)
-            .init_compress(self.packet_writer.compress());
+        self.packet_writer
+            .start_compression(&output.started(authenticated));
     }
 
     /// Answers the packet being processed with `SSH_MSG_UNIMPLEMENTED`

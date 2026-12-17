@@ -406,7 +406,7 @@ pub(crate) struct IncomingSshPacket {
 /// Packet writer for constructing and encrypting outgoing SSH packets.
 pub(crate) struct PacketWriter {
     cipher: Box<dyn SealingKey + Send>,
-    compress: Compress,
+    pub(crate) compress: Compress,
     packet_buffer: Vec<u8>,
     write_buffer: SSHBuffer,
     /// The packets sealed with `cipher`.
@@ -626,8 +626,13 @@ impl PacketWriter {
         self.write_buffer.bytes
     }
 
-    pub fn compress(&mut self) -> &mut Compress {
-        &mut self.compress
+    /// Starts a new stream of `compression`, or ends the one there is.
+    pub(crate) fn start_compression(&mut self, compression: &crate::compression::Compression) {
+        if self.as_openssh {
+            compression.init_compress_as_openssh(&mut self.compress)
+        } else {
+            compression.init_compress(&mut self.compress)
+        }
     }
 
     /// Write our NEWKEYS, and seal everything behind it with `cipher`.
