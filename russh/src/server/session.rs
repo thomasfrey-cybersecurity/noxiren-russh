@@ -2628,12 +2628,9 @@ pub(crate) mod tests {
         event_loop.await.unwrap().unwrap();
     }
 
-    /// Without [`Config::rekey_timeout`] nothing else keeps a client that
-    /// stops in the middle of a key exchange: the idle time ends it and so
-    /// does a disconnect, wherever it stops.
-    #[tokio::test]
-    async fn a_stalled_key_exchange_without_a_timeout_ends_all_the_same() {
-        let kexinit = super::super::openssh_tests::kexinit_of(
+    /// A KEXINIT the sessions of these tests have all algorithms of.
+    fn client_kexinit() -> Vec<u8> {
+        super::super::openssh_tests::kexinit_of(
             [
                 b"curve25519-sha256",
                 b"ssh-ed25519",
@@ -2648,7 +2645,15 @@ pub(crate) mod tests {
             ],
             0,
             b"",
-        );
+        )
+    }
+
+    /// Without [`Config::rekey_timeout`] nothing else keeps a client that
+    /// stops in the middle of a key exchange: the idle time ends it and so
+    /// does a disconnect, wherever it stops.
+    #[tokio::test]
+    async fn a_stalled_key_exchange_without_a_timeout_ends_all_the_same() {
+        let kexinit = client_kexinit();
         let mut init = vec![msg::KEX_ECDH_INIT];
         let mut point = [0; 32];
         point[0] = 9;
@@ -2762,22 +2767,26 @@ pub(crate) mod tests {
     }
 
     /// What the server holds for a client that leaves its KEXINIT
-    /// unanswered is bounded, whatever windows its channels had.
+    /// unanswered is bounded, whatever windows its channels had, and so it is
+    /// behind the client's KEXINIT, where `openssh_connection` goes on.
     #[tokio::test]
     async fn the_replies_held_during_a_key_exchange_are_bounded() {
-        for (openssh, closed, packet) in [
-            (true, 0, refused_open()),
-            (true, 512, refused_open()),
-            (false, 0, refused_open()),
-            (false, 512, refused_open()),
-            (true, 512, none_global_request()),
+        for (openssh, answered, closed, packet) in [
+            (true, false, 0, refused_open()),
+            (true, false, 512, refused_open()),
+            (false, false, 0, refused_open()),
+            (false, false, 512, refused_open()),
+            (true, false, 512, none_global_request()),
+            (true, true, 0, refused_open()),
+            (true, true, 512, none_global_request()),
         ] {
             let mut session = authenticated_session();
             with_manual_window(&mut session, true);
             allow_rekey(&mut session, crate::Limits::default());
-            Arc::get_mut(&mut session.common.config)
-                .unwrap()
-                .openssh_connection = openssh;
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            config.openssh_connection = openssh;
+            let key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519);
+            config.keys = vec![key.unwrap()];
             for id in 0..closed {
                 let mut channel = open_channel(id, 1 << 21, true);
                 channel.local_close_sent = true;
@@ -2793,12 +2802,16 @@ pub(crate) mod tests {
                 tokio::io::copy(&mut from_server, &mut sink).await
             });
             let mut framed = PacketWriter::clear();
+            if answered {
+                framed.packet_raw(&client_kexinit()).unwrap();
+                framed.flush_into(&mut to_server).await.unwrap();
+            }
             framed.packet_raw(&packet).unwrap();
             let framed = framed.buffer().buffer.clone();
             let mut sent = 0;
             while to_server.write_all(&framed).await.is_ok() {
                 sent += packet.len();
-                assert!(sent < 2 * 1024 * 1024, "{openssh} {closed}");
+                assert!(sent < 2 * 1024 * 1024, "{openssh} {answered} {closed}");
             }
             let ended = event_loop.await.unwrap();
             assert!(matches!(ended, Err(crate::Error::Pending)), "{ended:?}");

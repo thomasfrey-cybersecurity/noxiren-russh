@@ -272,7 +272,6 @@ order, after the login: CHANNEL_SUCCESS
 order, after the login: CHANNEL_SUCCESS, empty
 order, after the login: DEBUG, empty
 order, after the login: DEBUG, no language
-order, after the login: KEXINIT
 order, after the login: NEWKEYS
 order, after the login: NEWKEYS, a byte behind it
 order, after the login: PING
@@ -294,43 +293,22 @@ order, before a request: PONG
 order, before a request: PONG, empty
 order, before a request: UNIMPLEMENTED, empty
 order, before a request: type 0
-order, in a re-key after KEXINIT: CHANNEL_DATA
 order, in a re-key after KEXINIT: CHANNEL_FAILURE
 order, in a re-key after KEXINIT: CHANNEL_FAILURE, a byte behind it
-order, in a re-key after KEXINIT: CHANNEL_OPEN
-order, in a re-key after KEXINIT: CHANNEL_OPEN_CONFIRMATION
-order, in a re-key after KEXINIT: CHANNEL_OPEN_FAILURE
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS
 order, in a re-key after KEXINIT: CHANNEL_SUCCESS, empty
-order, in a re-key after KEXINIT: CHANNEL_WINDOW_ADJUST
 order, in a re-key after KEXINIT: DEBUG, empty
 order, in a re-key after KEXINIT: DEBUG, no language
-order, in a re-key after KEXINIT: GLOBAL_REQUEST
 order, in a re-key after KEXINIT: NEWKEYS
 order, in a re-key after KEXINIT: NEWKEYS, a byte behind it
 order, in a re-key after KEXINIT: PING
 order, in a re-key after KEXINIT: PING, a byte behind it
+order, in a re-key after KEXINIT: PING, empty
 order, in a re-key after KEXINIT: PONG
-order, in a re-key after KEXINIT: REQUEST_FAILURE
+order, in a re-key after KEXINIT: PONG, empty
 order, in a re-key after KEXINIT: REQUEST_FAILURE, a body
-order, in a re-key after KEXINIT: REQUEST_SUCCESS
-order, in a re-key after KEXINIT: REQUEST_SUCCESS, a body
 order, in a re-key after KEXINIT: UNIMPLEMENTED, empty
-order, in a re-key after KEXINIT: USERAUTH_REQUEST, empty
 order, in a re-key after KEXINIT: type 0
-order, in a re-key after KEXINIT: type 101
-order, in a re-key after KEXINIT: type 191
-order, in a re-key after KEXINIT: type 194
-order, in a re-key after KEXINIT: type 51
-order, in a re-key after KEXINIT: type 52
-order, in a re-key after KEXINIT: type 53
-order, in a re-key after KEXINIT: type 60
-order, in a re-key after KEXINIT: type 61
-order, in a re-key after KEXINIT: type 63
-order, in a re-key after KEXINIT: type 64
-order, in a re-key after KEXINIT: type 65
-order, in a re-key after KEXINIT: type 66
-order, in a re-key after KEXINIT: type 79
 order, in a re-key before NEWKEYS: CHANNEL_DATA
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE
 order, in a re-key before NEWKEYS: CHANNEL_FAILURE, a byte behind it
@@ -361,7 +339,9 @@ order, in a re-key before NEWKEYS: KEX_ECDH_INIT, empty
 order, in a re-key before NEWKEYS: NEWKEYS
 order, in a re-key before NEWKEYS: PING
 order, in a re-key before NEWKEYS: PING, a byte behind it
+order, in a re-key before NEWKEYS: PING, empty
 order, in a re-key before NEWKEYS: PONG
+order, in a re-key before NEWKEYS: PONG, empty
 order, in a re-key before NEWKEYS: REQUEST_FAILURE
 order, in a re-key before NEWKEYS: REQUEST_FAILURE, a body
 order, in a re-key before NEWKEYS: REQUEST_SUCCESS
@@ -629,7 +609,6 @@ prove ssh-ed25519, four times
 publickey-hostbound-v00@openssh.com, flag only
 publickey-hostbound-v00@openssh.com, no algorithm
 publickey-hostbound-v00@openssh.com, no body
-re-key, from zlib
 re-key, requests before KEX_ECDH_INIT
 re-key, to zlib
 request, auth-agent-req, a byte behind it, after a program

@@ -1616,6 +1616,8 @@ pub(crate) async fn reply<H: Handler + Send>(
     //     exchange: that answer is a transport message, written at once, so
     //     nothing reaches the connection layer buffer. Only during the initial
     //     strict key exchange is it a protocol error instead (checked above).
+    //     With `openssh_connection` such a message is handled as before, as
+    //     sshd does; the answers wait for our NEWKEYS, within the same bound.
     //   * Before it arrives (we initiated the rekey; the peer may not have seen
     //     our KEXINIT yet) their in-flight messages are legal. Handle them as
     //     usual, but bound the total, transport messages included, so a peer
@@ -1627,15 +1629,19 @@ pub(crate) async fn reply<H: Handler + Send>(
         if let (Some(&msg_type), SessionKexState::InProgress(kex)) =
             (pkt.buffer.first(), &session.kex)
         {
-            if kex.peer_kexinit_received() {
+            let openssh = session.common.config.openssh_connection;
+            if kex.peer_kexinit_received() && !openssh {
                 if msg_type >= msg::USERAUTH_REQUEST {
                     return Err(crate::Error::Inconsistent.into());
                 }
                 session.common.unimplemented()?;
                 return Ok(());
             }
-            let cost = session.pending_cost(&pkt.buffer);
-            session.pending_len = session.pending_len.saturating_add(cost);
+            // Behind our NEWKEYS no answer waits any more.
+            if session.output_held() {
+                let cost = session.pending_cost(&pkt.buffer);
+                session.pending_len = session.pending_len.saturating_add(cost);
+            }
             if session.pending_len > session.pending_limit {
                 return Err(crate::Error::Pending.into());
             }
