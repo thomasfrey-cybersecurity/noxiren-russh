@@ -211,7 +211,9 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| !channel.confirmed)
     }
 
-    pub fn newkeys(&mut self, newkeys: NewKeys) {
+    /// Take the keys and algorithms of a re-exchange into use, on the side
+    /// `role`.
+    pub(crate) fn newkeys(&mut self, newkeys: NewKeys, role: Role) {
         if let Some(ref mut enc) = self.encrypted {
             enc.exchange = Some(newkeys.exchange);
             enc.kex = newkeys.kex;
@@ -224,14 +226,18 @@ impl<C> CommonSession<C> {
             self.strict_kex = self.strict_kex || newkeys.names.strict_kex();
             enc.host_key_algorithm = newkeys.names.key;
 
-            // Reset compression state
-            enc.client_compression
-                .init_compress(self.packet_writer.compress());
-            enc.server_compression.init_decompress(&mut enc.decompress);
+            // Both directions start anew, compressed as just negotiated.
+            enc.client_compression = newkeys.names.client_compression;
+            enc.server_compression = newkeys.names.server_compression;
+            let authenticated = matches!(
+                enc.state,
+                EncryptedState::InitCompression | EncryptedState::Authenticated
+            );
+            enc.start_compression(self.packet_writer.compress(), role, authenticated);
         }
     }
 
-    pub fn encrypted(&mut self, state: EncryptedState, newkeys: NewKeys) {
+    pub(crate) fn encrypted(&mut self, state: EncryptedState, newkeys: NewKeys, role: Role) {
         let strict_kex = newkeys.names.strict_kex();
         self.encrypted = Some(Encrypted {
             exchange: Some(newkeys.exchange),
@@ -264,13 +270,7 @@ impl<C> CommonSession<C> {
         // after initial key exchange. Deferred compression ("zlib@openssh.com")
         // will be activated later, after authentication succeeds.
         if let Some(ref mut enc) = self.encrypted {
-            if !enc.client_compression.is_deferred() {
-                enc.client_compression
-                    .init_compress(self.packet_writer.compress());
-            }
-            if !enc.server_compression.is_deferred() {
-                enc.server_compression.init_decompress(&mut enc.decompress);
-            }
+            enc.start_compression(self.packet_writer.compress(), role, false);
         }
     }
 
@@ -358,7 +358,41 @@ pub(crate) enum InputUse {
     Refuse,
 }
 
+/// The side of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Client,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Server,
+}
+
 impl Encrypted {
+    /// Start the compression of both directions anew, as negotiated: the
+    /// client's names are those from the client to the server. A deferred
+    /// one ("zlib@openssh.com") starts once the client is `authenticated`.
+    fn start_compression(
+        &mut self,
+        compress: &mut crate::compression::Compress,
+        role: Role,
+        authenticated: bool,
+    ) {
+        use crate::compression::Compression;
+
+        let (output, input) = match role {
+            Role::Client => (&self.client_compression, &self.server_compression),
+            Role::Server => (&self.server_compression, &self.client_compression),
+        };
+        let started = |compression: &Compression| {
+            if compression.is_deferred() && !authenticated {
+                Compression::None
+            } else {
+                compression.clone()
+            }
+        };
+        started(output).init_compress(compress);
+        started(input).init_decompress(&mut self.decompress);
+    }
+
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel)
             && !channel.local_close_sent

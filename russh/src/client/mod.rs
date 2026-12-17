@@ -65,7 +65,7 @@ use crate::cipher::{self, OpeningKey, clear};
 use crate::kex::{KexAlgorithmImplementor, KexCause, KexProgress, SessionKexState};
 use crate::keys::PrivateKeyWithHashAlg;
 use crate::msg::{is_kex_msg, validate_server_msg_strict_kex};
-use crate::session::{CommonSession, EncryptedState, GlobalRequestResponse, NewKeys};
+use crate::session::{CommonSession, EncryptedState, GlobalRequestResponse, NewKeys, Role};
 use crate::ssh_read::SshRead;
 use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer, SshId};
 use crate::{
@@ -2079,7 +2079,7 @@ async fn reply<H: Handler>(
                             .await?;
                         {
                             let common = &mut session.common;
-                            common.newkeys(newkeys);
+                            common.newkeys(newkeys, Role::Client);
                             if let Some(enc) = common.encrypted.as_mut() {
                                 enc.last_rekey = Instant::now();
                                 enc.flush_all_pending_with_writer(
@@ -2120,7 +2120,7 @@ async fn reply<H: Handler>(
 
                         session
                             .common
-                            .encrypted(initial_encrypted_state(session), newkeys);
+                            .encrypted(initial_encrypted_state(session), newkeys, Role::Client);
 
                         if let Some(sender) = kex_done_signal.take() {
                             sender.send(agent_session_binding).unwrap_or(());

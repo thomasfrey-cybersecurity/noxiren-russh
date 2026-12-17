@@ -335,12 +335,7 @@ impl Session {
             }
             (EncryptedState::InitCompression, Some((msg, r))) => {
                 let mut r = map_err!(Decoder::new(r))?;
-                if enc.server_compression.is_deferred() {
-                    enc.server_compression
-                        .init_compress(self.common.packet_writer.compress());
-                }
-                enc.state = EncryptedState::Authenticated;
-                map_err!(self.announce_host_keys())?;
+                map_err!(self.finish_authentication())?;
                 // `openssh_connection` left this state when it sent the
                 // success (`Session::flush`).
                 self.server_read_authenticated(handler, *msg, &mut r).await

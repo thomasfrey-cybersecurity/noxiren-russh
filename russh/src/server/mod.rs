@@ -84,6 +84,9 @@ pub struct Config {
     /// OpenSSH clients will send an initial "none" auth to probe for authentication methods.
     pub auth_rejection_time_initial: Option<std::time::Duration>,
     /// The server's keys. The first key pair in the client's preference order will be chosen.
+    /// All of them are announced to the client (`hostkeys-00@openssh.com`)
+    /// with the first packet it sends after the authentication, except to the
+    /// old clients that cannot cope with it and that sshd spares too.
     pub keys: Vec<PrivateKey>,
     /// The server's host certificates.
     pub certificates: Vec<Certificate>,
@@ -140,8 +143,8 @@ pub struct Config {
     /// default.
     ///
     /// If active:
-    /// - the host keys are announced (`hostkeys-00@openssh.com`) right behind
-    ///   `SSH_MSG_USERAUTH_SUCCESS`, except to the clients sshd spares;
+    /// - the host keys are announced right behind `SSH_MSG_USERAUTH_SUCCESS`,
+    ///   without waiting for the client;
     /// - a channel opened by the client gets the lowest number not in use,
     ///   from 0, and keeps it until both sides sent
     ///   `SSH_MSG_CHANNEL_CLOSE`;
@@ -1627,7 +1630,7 @@ async fn reply<H: Handler + Send>(
                         // This is a rekey
                         {
                             let common = &mut session.common;
-                            common.newkeys(newkeys);
+                            common.newkeys(newkeys, Role::Server);
                             if let Some(enc) = common.encrypted.as_mut() {
                                 enc.last_rekey = Instant::now();
                                 enc.flush_all_pending_with_writer(
@@ -1654,6 +1657,7 @@ async fn reply<H: Handler + Send>(
                                 accepted: false,
                             },
                             newkeys,
+                            Role::Server,
                         );
                         if let Some(enc) = session.common.encrypted.as_mut() {
                             enc.output_limit = crate::session::MAX_HELD_OUTPUT;

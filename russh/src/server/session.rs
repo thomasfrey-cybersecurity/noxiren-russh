@@ -1267,59 +1267,58 @@ impl Session {
 
     /// Flush the session, i.e. encrypt the pending buffer.
     pub fn flush(&mut self) -> Result<(), Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            // Tearing down: get the queued packets (incl. DISCONNECT) out in
-            // order, kex or not.
-            let is_rekeying = self.kex.active() && !self.common.disconnected;
-            let mut wants_rekey = enc.flush(
-                &self.common.config.as_ref().limits,
-                &mut self.common.packet_writer,
-                is_rekeying,
-            )?;
-            if self.common.config.openssh_connection
-                && !is_rekeying
-                && !self.common.disconnected
-                && matches!(enc.state, EncryptedState::InitCompression)
-            {
-                // USERAUTH_SUCCESS is out. sshd compresses from here on and
-                // announces its host keys without waiting for the client.
-                if enc.server_compression.is_deferred() {
-                    enc.server_compression
-                        .init_compress(self.common.packet_writer.compress());
-                }
-                enc.state = EncryptedState::Authenticated;
-                if !spared_host_keys(&self.common.remote_sshid) && !self.common.config.keys.is_empty() {
-                    write_host_keys(&self.common.config.keys, &mut enc.write)?;
-                    wants_rekey |= enc.flush(
-                        &self.common.config.as_ref().limits,
-                        &mut self.common.packet_writer,
-                        is_rekeying,
-                    )?;
-                }
-            }
-            if wants_rekey
-                && self.kex == SessionKexState::Idle
-                && Self::automatic_rekey_eligible(&enc.state)
-            {
-                debug!("starting rekeying");
-                if enc.exchange.take().is_some() {
-                    // USERAUTH_SUCCESS was just flushed with the pre-authentication
-                    // compression state. If automatic rekeying is the first
-                    // post-authentication traffic, activate delayed server
-                    // compression before emitting KEXINIT, just as the next peer
-                    // packet would normally do.
-                    if matches!(enc.state, EncryptedState::InitCompression) {
-                        if enc.server_compression.is_deferred() {
-                            enc.server_compression
-                                .init_compress(self.common.packet_writer.compress());
-                        }
-                        enc.state = EncryptedState::Authenticated;
-                    }
-                    self.begin_rekey()?;
-                }
+        // Tearing down: get the queued packets (incl. DISCONNECT) out in
+        // order, kex or not.
+        let is_rekeying = self.kex.active() && !self.common.disconnected;
+        let mut wants_rekey = self.flush_packets(is_rekeying)?;
+        if self.common.config.openssh_connection && !is_rekeying && !self.common.disconnected {
+            // USERAUTH_SUCCESS is out. sshd compresses from here on and
+            // announces its host keys without waiting for the client.
+            self.finish_authentication()?;
+            wants_rekey |= self.flush_packets(is_rekeying)?;
+        }
+        if let Some(ref mut enc) = self.common.encrypted
+            && wants_rekey
+            && self.kex == SessionKexState::Idle
+            && Self::automatic_rekey_eligible(&enc.state)
+        {
+            debug!("starting rekeying");
+            if enc.exchange.take().is_some() {
+                self.begin_rekey()?;
             }
         }
         Ok(())
+    }
+
+    /// Seal the messages waiting, and tell whether a re-key is due.
+    fn flush_packets(&mut self, is_rekeying: bool) -> Result<bool, Error> {
+        let common = &mut self.common;
+        match common.encrypted {
+            Some(ref mut enc) => enc.flush(
+                &common.config.as_ref().limits,
+                &mut common.packet_writer,
+                is_rekeying,
+            ),
+            None => Ok(false),
+        }
+    }
+
+    /// Leave `InitCompression` once USERAUTH_SUCCESS is flushed: what follows
+    /// it, the KEXINIT of a re-exchange included, is compressed as
+    /// negotiated, and the host keys are announced.
+    pub(crate) fn finish_authentication(&mut self) -> Result<(), Error> {
+        let Some(ref mut enc) = self.common.encrypted else {
+            return Ok(());
+        };
+        if !matches!(enc.state, EncryptedState::InitCompression) {
+            return Ok(());
+        }
+        if enc.server_compression.is_deferred() {
+            enc.server_compression
+                .init_compress(self.common.packet_writer.compress());
+        }
+        enc.state = EncryptedState::Authenticated;
+        self.announce_host_keys()
     }
 
     /// `InitCompression` counts: USERAUTH_SUCCESS is flushed in that state and
@@ -1669,7 +1668,7 @@ impl Session {
     }
 
     pub(crate) fn announce_host_keys(&mut self) -> Result<(), Error> {
-        if self.common.config.openssh_connection && spared_host_keys(&self.common.remote_sshid) {
+        if spared_host_keys(&self.common.remote_sshid) {
             return Ok(());
         }
         if let Some(ref mut enc) = self.common.encrypted {
@@ -2054,6 +2053,7 @@ impl Session {
 
     pub(crate) fn begin_rekey(&mut self) -> Result<(), Error> {
         debug!("beginning re-key");
+        self.finish_authentication()?;
         self.pending_len = 0;
         self.pending_limit = self.rekey_pending_limit();
         self.rekey_started = self
@@ -2345,6 +2345,152 @@ mod tests {
             session.common.packet_writer.compress(),
             Compress::Zlib(_)
         ));
+    }
+
+    /// The outcome of a key exchange in which the client offered `to_server`
+    /// and `to_client` as its compression.
+    fn exchanged(to_server: &[u8], to_client: &[u8]) -> crate::session::NewKeys {
+        use std::borrow::Cow;
+
+        use crate::negotiation::Select;
+
+        let preferred = crate::Preferred {
+            kex: Cow::Borrowed(&[crate::kex::NONE]),
+            key: Cow::Borrowed(&[ssh_key::Algorithm::Ed25519]),
+            cipher: Cow::Borrowed(&[cipher::NONE]),
+            mac: Cow::Borrowed(&[mac::NONE]),
+            ..crate::Preferred::DEFAULT
+        };
+        let none = &b"none"[..];
+        let lists = [
+            none,
+            b"ssh-ed25519",
+            none,
+            none,
+            none,
+            none,
+            to_server,
+            to_client,
+            b"",
+            b"",
+        ];
+        let mut kexinit = vec![msg::KEXINIT];
+        kexinit.extend_from_slice(&[0; 16]);
+        for list in lists {
+            list.encode(&mut kexinit).unwrap();
+        }
+        kexinit.extend_from_slice(&[0; 5]);
+        let names = crate::negotiation::Server::read_kex(
+            &kexinit,
+            &preferred,
+            None,
+            None,
+            &KexCause::Initial,
+        )
+        .unwrap();
+        crate::session::NewKeys {
+            exchange: Exchange::default(),
+            names,
+            kex: KEXES.get(&NONE).unwrap().make(),
+            key: 0,
+            cipher: cipher::CipherPair {
+                local_to_remote: Box::new(cipher::clear::Key),
+                remote_to_local: Box::new(cipher::clear::Key),
+            },
+            session_id: CryptoVec::new(),
+        }
+    }
+
+    /// Whether the output and the input of a session are compressed.
+    fn compressed(session: &mut Session) -> (bool, bool) {
+        (
+            matches!(session.common.packet_writer.compress(), Compress::Zlib(_)),
+            matches!(
+                session.common.encrypted.as_ref().unwrap().decompress,
+                Decompress::Zlib(_)
+            ),
+        )
+    }
+
+    /// Each direction is compressed as the last key exchange negotiated it
+    /// for that direction, the delayed method only for an authenticated
+    /// client.
+    #[test]
+    fn a_rekey_changes_the_compression_of_each_direction() {
+        let (none, delayed, zlib) = (&b"none"[..], &b"zlib@openssh.com"[..], &b"zlib"[..]);
+        let unauthenticated = || {
+            EncryptedState::WaitingAuthRequest(AuthRequest::server(
+                MethodSet::server_supported(),
+                0,
+            ))
+        };
+        let mut session = authenticated_session();
+        for (to_server, to_client, expected) in [
+            (none, none, (false, false)),
+            (delayed, delayed, (true, true)),
+            (delayed, none, (false, true)),
+            (none, delayed, (true, false)),
+            (zlib, none, (false, true)),
+            (none, none, (false, false)),
+        ] {
+            let newkeys = exchanged(to_server, to_client);
+            session.common.newkeys(newkeys, crate::session::Role::Server);
+            assert_eq!(compressed(&mut session), expected);
+        }
+        for (to_server, to_client, expected) in [
+            (delayed, delayed, (false, false)),
+            (zlib, delayed, (false, true)),
+            (delayed, zlib, (true, false)),
+        ] {
+            let newkeys = exchanged(to_server, to_client);
+            session
+                .common
+                .encrypted(unauthenticated(), newkeys, crate::session::Role::Server);
+            assert_eq!(compressed(&mut session), expected);
+            let newkeys = exchanged(to_server, to_client);
+            session.common.newkeys(newkeys, crate::session::Role::Server);
+            assert_eq!(compressed(&mut session), expected);
+        }
+    }
+
+    /// The host keys are announced once, but not to the clients sshd spares.
+    #[test]
+    fn host_keys_are_announced_to_clients_that_cope_with_it() {
+        let key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519);
+        for (client_id, announced) in [
+            (&b"SSH-2.0-test"[..], true),
+            (b"SSH-2.0-TTSSH/2.72 Win32", false),
+            (b"SSH-2.0-Cisco-1.25", false),
+        ] {
+            let mut session = authenticated_session();
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            config.keys = vec![key.clone().unwrap()];
+            session.common.remote_sshid = client_id.to_vec();
+            session.common.encrypted.as_mut().unwrap().state = EncryptedState::InitCompression;
+            session.finish_authentication().unwrap();
+            session.finish_authentication().unwrap();
+            let write = &session.common.encrypted.as_ref().unwrap().write;
+            assert_eq!(!write.is_empty(), announced);
+            let name = &b"hostkeys-00@openssh.com"[..];
+            let times = write.windows(name.len()).filter(|at| *at == name).count();
+            assert_eq!(times, usize::from(announced));
+        }
+    }
+
+    /// The KEXINIT that answers a client's right after the authentication is
+    /// compressed as all that follows USERAUTH_SUCCESS.
+    #[tokio::test]
+    async fn a_rekey_right_after_the_authentication_is_compressed() {
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::InitCompression;
+        enc.server_compression = Compression::ZlibOpenSSH;
+        session.begin_rekey().unwrap();
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert!(matches!(enc.state, EncryptedState::Authenticated));
+        // The first packet is a zlib stream.
+        assert_eq!(session.common.packet_writer.buffer().buffer[5], 0x78);
     }
 
     /// `authenticated_session` negotiates the `none` kex, which cannot be
