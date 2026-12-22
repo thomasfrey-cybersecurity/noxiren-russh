@@ -174,17 +174,15 @@ async fn connect_with(options: Options) -> Pair {
 
 async fn setup(options: Options) -> Pair {
     let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
-    let config = russh::server::Config {
-        methods: MethodSet::from(&[MethodKind::None][..]),
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![key],
-        window_size: WINDOW,
-        maximum_packet_size: PACKET,
-        manual_window: options.manual_window,
-        limits: options.limits.unwrap_or_default(),
-        ..Default::default()
-    };
+    let mut config = russh::server::Config::default();
+    config.methods = MethodSet::from(&[MethodKind::None][..]);
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.keys = vec![key];
+    config.window_size = WINDOW;
+    config.maximum_packet_size = PACKET;
+    config.manual_window = options.manual_window;
+    config.limits = options.limits.unwrap_or_default();
     let (client_io, server_io) = tokio::io::duplex(8 << 20);
     let written = Arc::new(AtomicUsize::new(0));
     let client_io = Counted {
@@ -344,8 +342,18 @@ async fn upload_in_flight(upload: u32, chunk: usize, close_at_gate: bool) -> Pai
 
 async fn rekey_with_upload_in_flight(upload: u32, chunk: usize) {
     let mut pair = upload_in_flight(upload, chunk, false).await;
-    for _ in 0..upload / WINDOW {
-        assert_eq!(next(&mut pair.channel).await, None, "no refill on receipt");
+    // Answers that came while nobody read are one message.
+    let mut left = b"ack".repeat((upload / WINDOW) as usize);
+    while !left.is_empty() {
+        match tokio::time::timeout(LIVENESS, pair.channel.wait()).await {
+            Ok(Some(ChannelMsg::Data { data })) => {
+                assert_eq!(data, left.split_off(left.len() - data.len()))
+            }
+            Ok(Some(ChannelMsg::WindowAdjusted { .. })) => panic!("a refill on receipt"),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the channel closed"),
+            Err(_) => panic!("nothing within {LIVENESS:?}"),
+        }
     }
 }
 

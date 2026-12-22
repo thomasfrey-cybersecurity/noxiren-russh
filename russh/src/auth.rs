@@ -409,10 +409,36 @@ pub enum CurrentRequest {
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         expected_responses: usize,
     },
-    GssapiWithMic,
+    GssapiWithMic {
+        /// Reply that the server must send
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        expect: GssapiExpect,
+    },
+}
+
+/// `gssapi-with-mic` reply that the server must send
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GssapiExpect {
+    /// `SSH_MSG_USERAUTH_GSSAPI_RESPONSE`, after the request
+    Response,
+    /// A token, an error or an error token, after a client token
+    Token,
+    /// RFC 4462 Section 3.8 allows an error token after an error
+    ErrTok,
+    /// The client sends next, or the server can only send success or failure
+    Nothing,
 }
 
 impl AuthRequest {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn gssapi_expect(&mut self) -> Option<&mut GssapiExpect> {
+        match self.current {
+            Some(CurrentRequest::GssapiWithMic { ref mut expect }) => Some(expect),
+            _ => None,
+        }
+    }
+
     pub(crate) fn server(methods: MethodSet, max_rejections: usize) -> Self {
         Self {
             initial_methods: methods.clone(),
@@ -435,7 +461,9 @@ impl AuthRequest {
                     expected_responses: 0,
                 })
             }
-            Method::GssapiWithMic { .. } => Some(CurrentRequest::GssapiWithMic),
+            Method::GssapiWithMic { .. } => Some(CurrentRequest::GssapiWithMic {
+                expect: GssapiExpect::Response,
+            }),
             _ => None,
         };
         Self {

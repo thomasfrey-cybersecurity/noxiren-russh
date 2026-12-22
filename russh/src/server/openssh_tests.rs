@@ -1005,7 +1005,8 @@ async fn a_channel_that_is_to_be_closed_does_not_hold_up_the_session() {
         let waited = tokio::time::timeout(Duration::from_secs(5), after_close).await;
         waited.expect("held up by data");
         assert!(session.channels.is_empty());
-        while let Ok(left) = handler.0[0].read_half.receiver.try_recv() {
+        while let Some(Some(left)) =
+            futures::FutureExt::now_or_never(handler.0[0].read_half.receiver.recv()) {
             assert!(!matches!(left, ChannelMsg::Data { .. }));
         }
     }

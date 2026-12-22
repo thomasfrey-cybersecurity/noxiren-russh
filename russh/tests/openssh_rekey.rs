@@ -198,12 +198,10 @@ async fn the_ssh_of_the_system_changes_keys_with_our_server() {
     for suite in suites() {
         for (theirs, openssh) in [(true, true), (true, false), (false, true), (false, false)] {
             let name = format!("{}, openssh_connection {openssh}", suite.name());
-            let mut config = server::Config {
-                openssh_connection: openssh,
-                keys: vec![key.clone()],
-                preferred: suite.preferred(),
-                ..Default::default()
-            };
+            let mut config = server::Config::default();
+            config.openssh_connection = openssh;
+            config.keys = vec![key.clone()];
+            config.preferred = suite.preferred();
             if !theirs {
                 config.limits = limits();
             }
@@ -318,10 +316,8 @@ async fn our_client_changes_keys_with_the_sshd_of_the_system() {
                 .expect("these tests need OpenSSH's server");
             let stream = tokio::io::join(sshd.stdout.take().unwrap(), sshd.stdin.take().unwrap());
 
-            let mut config = client::Config {
-                preferred: suite.preferred(),
-                ..Default::default()
-            };
+            let mut config = client::Config::default();
+            config.preferred = suite.preferred();
             if !theirs {
                 config.limits = limits();
             }

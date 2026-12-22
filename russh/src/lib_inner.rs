@@ -479,7 +479,9 @@ impl ChannelId {
 impl Decode for ChannelId {
     type Error = ssh_encoding::Error;
 
-    fn decode(reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>) -> Result<Self, Self::Error> {
+    fn decode(
+        reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>,
+    ) -> Result<Self, Self::Error> {
         Ok(Self(u32::decode(reader)?))
     }
 }
@@ -526,12 +528,17 @@ pub(crate) struct ChannelParams {
     sender_channel: ChannelId,
     recipient_window_size: u32,
     sender_window_size: u32,
+    /// Received data queued to the [`Channel`] and not read yet. Its window is
+    /// returned to the peer once it is read
+    unread: u32,
     recipient_maximum_packet_size: u32,
     sender_maximum_packet_size: u32,
     /// Has the other side confirmed the channel?
     pub confirmed: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     wants_reply: bool,
+    /// The peer opened this channel with type `session`
+    session: bool,
     /// (buffer, extended stream #, data offset in buffer)
     pending_data: std::collections::VecDeque<(bytes::Bytes, Option<u32>, usize)>,
     pending_eof: bool,
@@ -548,9 +555,6 @@ pub(crate) struct ChannelParams {
     /// What [`server::Config::openssh_connection`] knows of the program a
     /// channel runs.
     program: Program,
-    /// Whether the peer opened it as a session: sshd takes requests for no
-    /// other channel ([`server::Config::openssh_connection`]).
-    session: bool,
     /// What the peer sent past its window in a row
     /// (`server::Config::openssh_connection`).
     window_exceeded: u32,

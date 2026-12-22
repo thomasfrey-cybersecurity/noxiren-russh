@@ -283,10 +283,9 @@ impl client::Handler for Client {
 }
 
 async fn start_server(behavior: ServerBehavior) -> Result<SocketAddr, anyhow::Error> {
-    let config = Arc::new(server::Config {
-        keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+    let config = Arc::new(config);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {

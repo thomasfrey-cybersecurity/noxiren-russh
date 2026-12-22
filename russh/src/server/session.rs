@@ -8,7 +8,7 @@ use channels::WindowSizeRef;
 use kex::ServerKex;
 use log::debug;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -40,6 +40,9 @@ pub struct Session {
     /// When the current or last key re-exchange started.
     pub(crate) rekey_started: Option<tokio::time::Instant>,
     pub(crate) host_key_proofs: super::encrypted::HostKeyProofs,
+    pub(crate) reads_receiver: UnboundedReceiver<crate::channels::ReadEvent>,
+    /// Peer channel opens that the handler has not answered yet
+    pub(crate) pending_channel_opens: usize,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     /// Numbers of the channels the client opened and the handler has not
     /// answered yet ([`Config::openssh_connection`]).
@@ -214,6 +217,7 @@ impl ChannelOpenHandle {
 /// Handle to a session, used to send messages to a client outside of
 /// the request/response cycle.
 pub struct Handle {
+    pub(crate) reads: UnboundedSender<crate::channels::ReadEvent>,
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     /// Apart from `sender`, which the session does not read while a key
@@ -441,7 +445,7 @@ impl Handle {
     /// confirmed that it allows agent forwarding. See
     /// [PROTOCOL.agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent).
     pub async fn channel_open_agent(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -460,7 +464,7 @@ impl Handle {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -485,7 +489,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -508,7 +512,7 @@ impl Handle {
         &self,
         socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -530,7 +534,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -552,7 +556,7 @@ impl Handle {
         &self,
         server_socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -572,7 +576,7 @@ impl Handle {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -590,7 +594,7 @@ impl Handle {
 
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        mut receiver: crate::channels::QueueReceiver,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, Error> {
         loop {
@@ -609,7 +613,12 @@ impl Handle {
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
+                        read_half: ChannelReadHalf {
+                            receiver,
+                            id,
+                            reads: self.reads.clone(),
+                            unreported: 0,
+                        },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -1094,6 +1103,19 @@ impl Session {
                 () = &mut rekey_timeout => {
                     debug!("the client did not finish a key exchange");
                     return Err(crate::Error::ConnectionTimeout.into());
+                }
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                    let target = self.target_window_size;
+                    // With `manual_window` the application grants the window.
+                    if !self.common.config.manual_window
+                        && let Some(ref mut enc) = self.common.encrypted
+                        && enc.data_read(channel, bytes, target)?
+                    {
+                        let window = handler.adjust_window(channel, self.target_window_size);
+                        if window > 0 {
+                            self.target_window_size = window
+                        }
+                    }
                 }
                 msg = self.priority_receiver.recv(), if self.common.encrypted.is_some() => {
                     match msg {
@@ -1634,6 +1656,7 @@ impl Session {
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
         self.reserved_channels.remove(&pending.sender_channel);
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -2144,22 +2167,18 @@ impl Session {
     }
 
     /// How much non-kex traffic the peer may send before it sees our KEXINIT:
-    /// twice the larger of `window_size` and, with
-    /// [`Config::manual_window`], the receive window granted across all
-    /// channels (grants can open more than `window_size`, and none are sent
-    /// during the key exchange).
+    /// twice the larger of `window_size` and the receive window granted across
+    /// all channels (that can be more than `window_size`, and nothing is
+    /// granted during the key exchange).
     fn rekey_pending_limit(&self) -> u64 {
-        let granted = match &self.common.encrypted {
-            Some(enc) if self.common.config.manual_window => enc.receive_window_total(),
-            _ => 0,
-        };
+        let enc = self.common.encrypted.as_ref();
+        let granted = enc.map_or(0, |enc| enc.receive_window_total());
         rekey_pending_bound(self.common.config.window_size, granted)
     }
 
     /// What a non-kex message received during a key exchange counts against
-    /// `pending_limit`: its length, except that with
-    /// [`Config::manual_window`] channel data counts by its payload (at least
-    /// one byte), which is what the grants in `pending_limit` measure. Data
+    /// `pending_limit`: its length, except that channel data counts by its
+    /// payload (at least one byte), which is what the grants in `pending_limit` measure. Data
     /// for a channel that is not open, or that we closed while the peer's
     /// data was in flight, counts nothing: it is dropped on arrival without
     /// keeping anything. (If the channel closed after `begin_rekey`, its
@@ -2170,9 +2189,6 @@ impl Session {
             Some(&msg::CHANNEL_EXTENDED_DATA) => 13,
             _ => return packet.len() as u64,
         };
-        if !self.common.config.manual_window {
-            return packet.len() as u64;
-        }
         let open = packet
             .get(1..5)
             .and_then(|id| <[u8; 4]>::try_from(id).ok())
@@ -2277,9 +2293,11 @@ pub(crate) mod tests {
     pub(crate) fn authenticated_session() -> Session {
         let config = Arc::new(crate::server::Config::default());
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
+            reads,
             priority_sender,
             sender,
             disconnect_sender,
@@ -2343,6 +2361,8 @@ pub(crate) mod tests {
             rekey_started: None,
             host_key_proofs: Default::default(),
             proof_hash_named: None,
+            reads_receiver,
+            pending_channel_opens: 0,
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -2781,6 +2801,72 @@ pub(crate) mod tests {
         enc.decompress = Decompress::None;
     }
 
+    struct AcceptSessions(usize);
+
+    impl crate::server::Handler for AcceptSessions {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: crate::Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0 += 1;
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    /// Replies to channel opens are held back during a rekey that we started.
+    /// At most `max_channels` opens may each hold a channel and a queued reply
+    #[tokio::test]
+    async fn channel_open_flood_during_stalled_rekey_is_bounded() {
+        const MAX_CHANNELS: usize = 4;
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .max_channels = MAX_CHANNELS;
+        session.flush().unwrap();
+        assert!(session.kex.active(), "the peer never answers this rekey");
+
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        "session".encode(&mut open).unwrap();
+        for field in [0u32, 1024 * 1024, 32 * 1024] {
+            field.encode(&mut open).unwrap();
+        }
+        let mut handler = AcceptSessions(0);
+        for _ in 0..200 {
+            let mut pkt = session
+                .maybe_decompress(&mut incoming_packet(open.clone()))
+                .unwrap();
+            super::super::reply(&mut session, &mut handler, &mut pkt)
+                .await
+                .unwrap();
+        }
+        assert_eq!(handler.0, MAX_CHANNELS);
+        assert_eq!(session.pending_channel_opens, MAX_CHANNELS);
+
+        let mut queued = Vec::new();
+        while let Ok(msg) = session.priority_receiver.try_recv() {
+            queued.push(msg);
+        }
+        assert_eq!(queued.len(), MAX_CHANNELS);
+
+        // The opened channels still count against the limit
+        for msg in queued {
+            session.dispatch_msg(msg).unwrap();
+        }
+        assert_eq!(session.pending_channel_opens, 0);
+        assert_eq!(session.channels.len(), MAX_CHANNELS);
+        let mut pkt = session.maybe_decompress(&mut incoming_packet(open)).unwrap();
+        super::super::reply(&mut session, &mut handler, &mut pkt)
+            .await
+            .unwrap();
+        assert_eq!(handler.0, MAX_CHANNELS);
+    }
+
     #[test]
     fn no_rekey_deadline_when_the_kex_cannot_be_repeated() {
         let mut session = authenticated_session();
@@ -3036,6 +3122,7 @@ pub(crate) mod tests {
             sender_channel: ChannelId(id),
             recipient_window_size: 0,
             sender_window_size: window,
+            unread: 0,
             recipient_maximum_packet_size: 0,
             sender_maximum_packet_size: 0,
             confirmed,
@@ -3194,11 +3281,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pending_cost_counts_whole_messages_without_manual_window() {
+    fn pending_cost_is_the_same_with_and_without_manual_window() {
         let mut session = authenticated_session();
-        with_manual_window(&mut session, false);
-        assert_eq!(session.pending_cost(&channel_data(1000)), 1009);
-        assert_eq!(session.pending_cost(&channel_extended_data(1000)), 1013);
+        let window = session.common.config.window_size;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.channels.insert(ChannelId(7), open_channel(7, window, true));
+        for manual in [false, true] {
+            with_manual_window(&mut session, manual);
+            assert_eq!(session.pending_cost(&channel_data(1000)), 1000);
+            assert_eq!(session.pending_cost(&channel_extended_data(1000)), 1000);
+        }
         assert_eq!(session.pending_cost(&[msg::IGNORE; 100]), 100);
     }
 
@@ -3211,10 +3303,10 @@ pub(crate) mod tests {
             enc.channels
                 .insert(ChannelId(id), open_channel(id, window, true));
         }
-        with_manual_window(&mut session, false);
-        assert_eq!(session.rekey_pending_limit(), 2 * u64::from(window));
-        with_manual_window(&mut session, true);
-        assert_eq!(session.rekey_pending_limit(), 6 * u64::from(window));
+        for manual in [false, true] {
+            with_manual_window(&mut session, manual);
+            assert_eq!(session.rekey_pending_limit(), 6 * u64::from(window));
+        }
     }
 
     /// What `reply` makes of `packet` while our KEXINIT is unanswered.
