@@ -975,7 +975,7 @@ impl Session {
                     channel_params.recipient_maximum_packet_size,
                     channel_params.recipient_window_size,
                     self.common.config.channel_buffer_size,
-                    self.reads_sender.clone(),
+                    Some(self.reads_sender.clone()),
                 );
 
                 let pending = crate::PendingChannelOpen {

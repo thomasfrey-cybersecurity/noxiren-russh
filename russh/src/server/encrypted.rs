@@ -2850,7 +2850,7 @@ mod tests {
                 session.common.config.window_size,
                 session.common.config.maximum_packet_size,
             );
-        let (sender, _receiver) = crate::channels::queue(1);
+        let (sender, _receiver) = crate::channels::queue(1, true);
         session
             .channels
             .insert(channel, crate::channels::ChannelRef::new(sender));
@@ -3152,7 +3152,7 @@ mod tests {
         };
         let config = Arc::new(config);
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = crate::server::session::read_events(&config);
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
@@ -4224,10 +4224,7 @@ impl Session {
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
                 let target = self.target_window_size;
-                let read = self
-                    .channels
-                    .get(&channel_num)
-                    .is_some_and(|chan| !chan.is_closed());
+                let read = self.sender.reads.is_some() && self.reader_of(channel_num).is_some();
 
                 let mut taken = InputUse::Deliver;
                 if let Some(ref mut enc) = self.common.encrypted {

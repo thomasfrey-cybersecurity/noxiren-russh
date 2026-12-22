@@ -827,7 +827,10 @@ impl Encrypted {
         bytes: Option<u32>,
         target: u32,
     ) -> Result<bool, crate::Error> {
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        // No message may follow our close.
+        if let Some(channel) = self.channels.get_mut(&channel)
+            && !channel.local_close_sent
+        {
             channel.unread = bytes.map_or(0, |bytes| channel.unread.saturating_sub(bytes));
             let held = channel.sender_window_size.saturating_add(channel.unread);
             if target.saturating_sub(held) > (target / READ_REFILL_STEP).max(1) {
@@ -1619,6 +1622,13 @@ mod tests {
 
         // Closed channels are ignored
         assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
+
+        // Nothing follows our close, also while the peer's is not there yet
+        assert!(enc.data_queued(id, 1024));
+        enc.channels.get_mut(&id).unwrap().local_close_sent = true;
+        let written = enc.write.len();
+        assert!(!enc.data_read(id, None, 1024).unwrap());
+        assert_eq!(enc.write.len(), written);
     }
 
     // flush_pending (single-channel path)

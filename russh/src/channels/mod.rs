@@ -14,7 +14,7 @@ mod channel_ref;
 pub use channel_ref::ChannelRef;
 
 mod queue;
-pub(crate) use queue::{QueueReceiver, queue};
+pub(crate) use queue::{QueueReceiver, QueueSender, queue};
 
 mod channel_stream;
 pub use channel_stream::ChannelStream;
@@ -150,7 +150,9 @@ impl WindowSizeRef {
 pub struct ChannelReadHalf {
     pub(crate) receiver: QueueReceiver,
     pub(crate) id: ChannelId,
-    pub(crate) reads: UnboundedSender<ReadEvent>,
+    /// `None` where the window does not follow the reads: the session is told
+    /// nothing, as it would do nothing with it
+    pub(crate) reads: Option<UnboundedSender<ReadEvent>>,
     /// Bytes read and not reported to the session yet
     pub(crate) unreported: u32,
 }
@@ -167,7 +169,9 @@ pub(crate) type ReadEvent = (ChannelId, Option<u32>);
 
 impl Drop for ChannelReadHalf {
     fn drop(&mut self) {
-        let _ = self.reads.send((self.id, None));
+        if let Some(reads) = &self.reads {
+            let _ = reads.send((self.id, None));
+        }
     }
 }
 
@@ -185,13 +189,16 @@ impl ChannelReadHalf {
 
     pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChannelMsg>> {
         let msg = ready!(self.receiver.poll_recv(cx));
+        let Some(reads) = &self.reads else {
+            return Poll::Ready(msg);
+        };
         if let Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) = &msg {
             self.unreported = self.unreported.saturating_add(data.len() as u32);
         }
         if self.unreported > 0
             && (self.unreported >= READ_REPORT_BATCH || self.receiver.is_empty())
         {
-            let _ = self.reads.send((self.id, Some(self.unreported)));
+            let _ = reads.send((self.id, Some(self.unreported)));
             self.unreported = 0;
         }
         Poll::Ready(msg)
@@ -505,9 +512,9 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
         max_packet_size: u32,
         window_size: u32,
         channel_buffer_size: usize,
-        reads: UnboundedSender<ReadEvent>,
+        reads: Option<UnboundedSender<ReadEvent>>,
     ) -> (Self, ChannelRef) {
-        let (tx, rx) = queue(channel_buffer_size);
+        let (tx, rx) = queue(channel_buffer_size, reads.is_some());
         let window_size = WindowSizeRef::new(window_size);
         let read_half = ChannelReadHalf {
             receiver: rx,
@@ -882,7 +889,7 @@ mod tests {
                 1024,
                 1024,
                 8,
-                tokio::sync::mpsc::unbounded_channel().0,
+                Some(tokio::sync::mpsc::unbounded_channel().0),
             );
 
         channel.data_bytes(Bytes::from_static(b"channel")).await.unwrap();

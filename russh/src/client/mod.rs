@@ -823,7 +823,7 @@ impl<H: Handler> Handle<H> {
                         read_half: ChannelReadHalf {
                             receiver,
                             id,
-                            reads: self.reads.clone(),
+                            reads: Some(self.reads.clone()),
                             unreported: 0,
                         },
                     });
@@ -908,7 +908,7 @@ impl<H: Handler> Handle<H> {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size, true);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -926,7 +926,7 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size, true);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -957,7 +957,7 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size, true);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -979,7 +979,7 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size, true);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -2395,7 +2395,7 @@ mod tests {
             32768,
             1 << 21,
             4,
-            tokio::sync::mpsc::unbounded_channel().0,
+            Some(tokio::sync::mpsc::unbounded_channel().0),
         );
         session.channels.insert(id, channel_ref);
         (session, sender, channel, id)

@@ -5,7 +5,11 @@
 //! by their number. Many small packets would fill the queue before the window
 //! is spent and stall the session for every channel. Data that arrives behind
 //! other data of any kind is appended to it and takes no new slot. Empty data
-//! packets cost the peer no window and are not queued
+//! packets cost the peer no window and are not queued.
+//!
+//! That holds only where the window follows the reads. Where the application
+//! grants it, or data is taken past it, nothing but the slots bounds the
+//! queue, so every message takes one
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +41,8 @@ fn data_parts(msg: &ChannelMsg) -> Option<(Option<u32>, &Bytes)> {
 struct State {
     entries: VecDeque<Entry>,
     capacity: usize,
+    /// Data is appended to data and takes no slot
+    joins: bool,
     sender_gone: bool,
     receiver_closed: bool,
     /// The session is the only sender. There is one receiver
@@ -53,6 +59,9 @@ impl State {
         // An empty packet costs the peer no window. It must not take a slot
         if data.is_empty() {
             return Ok(());
+        }
+        if !self.joins {
+            return self.push_entry(msg);
         }
         // The tail is a single data message. Convert it to a run that can grow
         if let Some(Entry::Msg(tail)) = self.entries.back()
@@ -133,11 +142,13 @@ pub struct QueueSender(Arc<Shared>);
 
 pub struct QueueReceiver(Arc<Shared>);
 
-/// A queue with `capacity` slots. See the module documentation
-pub fn queue(capacity: usize) -> (QueueSender, QueueReceiver) {
+/// A queue with `capacity` slots, where data `joins` data only if the receive
+/// window bounds it. See the module documentation
+pub fn queue(capacity: usize, joins: bool) -> (QueueSender, QueueReceiver) {
     let shared = Arc::new(Shared(Mutex::new(State {
         entries: VecDeque::new(),
         capacity: capacity.max(1),
+        joins,
         sender_gone: false,
         receiver_closed: false,
         sender_waker: None,
@@ -269,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn consecutive_data_shares_a_slot() {
-        let (sender, mut receiver) = queue(2);
+        let (sender, mut receiver) = queue(2, true);
         for _ in 0..1000 {
             sender.try_send(data(b"ab")).expect("joins the data");
         }
@@ -304,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_joins_a_partly_read_run() {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = queue(1, true);
         // An empty packet is dropped even when the queue is empty
         sender.try_send(data(b"")).expect("dropped");
         assert!(receiver.is_empty());
@@ -338,7 +349,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_waits_for_a_slot_and_order_is_kept() {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = queue(1, true);
         sender.send(ChannelMsg::Eof).await.expect("first slot");
         let blocked = tokio::spawn(async move {
             sender.send(ChannelMsg::Close).await.expect("receiver is there");
@@ -355,12 +366,21 @@ mod tests {
 
     #[tokio::test]
     async fn close_keeps_what_is_queued_and_refuses_the_rest() {
-        let (sender, mut receiver) = queue(4);
+        let (sender, mut receiver) = queue(4, true);
         sender.try_send(data(b"a")).expect("slot");
         receiver.close();
         assert!(sender.is_closed());
         assert!(sender.send(data(b"b")).await.is_err());
         assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
         assert!(receiver.recv().await.is_none());
+    }
+
+    #[test]
+    fn every_message_takes_a_slot_where_data_does_not_join() {
+        for joins in [false, true] {
+            let (sender, _receiver) = queue(3, joins);
+            let taken = (0..100).filter(|_| sender.try_send(data(b"x")).is_ok()).count();
+            assert_eq!(taken, if joins { 100 } else { 3 });
+        }
     }
 }

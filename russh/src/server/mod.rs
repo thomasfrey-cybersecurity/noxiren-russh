@@ -1688,7 +1688,7 @@ where
     // Reading SSH id and allocating a session.
     let mut stream = SshRead::new(stream);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (reads, reads_receiver) = server::session::read_events(&config);
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
     let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
     let handle = server::session::Handle {

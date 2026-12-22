@@ -213,11 +213,29 @@ impl ChannelOpenHandle {
     }
 }
 
+/// How the channels of a session tell it what was read of them, if their
+/// receive windows follow the reads. With [`Config::manual_window`] the
+/// application grants them, and with [`Config::openssh_connection`] sshd's
+/// rules hold: there nobody waits for an event, a channel number may be in use
+/// again when one comes, and a client could pile them up during a key exchange
+/// it does not finish.
+pub(crate) fn read_events(
+    config: &Config,
+) -> (
+    Option<UnboundedSender<crate::channels::ReadEvent>>,
+    UnboundedReceiver<crate::channels::ReadEvent>,
+) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let paced = !config.manual_window && !config.openssh_connection;
+    (paced.then_some(sender), receiver)
+}
+
 #[derive(Clone, Debug)]
 /// Handle to a session, used to send messages to a client outside of
 /// the request/response cycle.
 pub struct Handle {
-    pub(crate) reads: UnboundedSender<crate::channels::ReadEvent>,
+    /// See [`read_events`].
+    pub(crate) reads: Option<UnboundedSender<crate::channels::ReadEvent>>,
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     /// Apart from `sender`, which the session does not read while a key
@@ -238,6 +256,11 @@ pub struct Handle {
 pub(crate) type WindowGrants = Arc<std::sync::Mutex<HashMap<ChannelId, u32>>>;
 
 impl Handle {
+    /// The queue of a channel this side opens.
+    fn channel_queue(&self) -> (crate::channels::QueueSender, crate::channels::QueueReceiver) {
+        crate::channels::queue(self.channel_buffer_size, self.reads.is_some())
+    }
+
     /// Send data to the session referenced by this handler. With
     /// [`Config::openssh_connection`] it waits while 64 KiB of the channel's
     /// output wait for the client, as a program waits for a full pipe, and
@@ -445,7 +468,7 @@ impl Handle {
     /// confirmed that it allows agent forwarding. See
     /// [PROTOCOL.agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent).
     pub async fn channel_open_agent(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -464,7 +487,7 @@ impl Handle {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -489,7 +512,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -512,7 +535,7 @@ impl Handle {
         &self,
         socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -534,7 +557,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -556,7 +579,7 @@ impl Handle {
         &self,
         server_socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -576,7 +599,7 @@ impl Handle {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
+        let (sender, receiver) = self.channel_queue();
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -1106,9 +1129,7 @@ impl Session {
                 }
                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
                     let target = self.target_window_size;
-                    // With `manual_window` the application grants the window.
-                    if !self.common.config.manual_window
-                        && let Some(ref mut enc) = self.common.encrypted
+                    if let Some(ref mut enc) = self.common.encrypted
                         && enc.data_read(channel, bytes, target)?
                     {
                         let window = handler.adjust_window(channel, self.target_window_size);
@@ -2293,7 +2314,7 @@ pub(crate) mod tests {
     pub(crate) fn authenticated_session() -> Session {
         let config = Arc::new(crate::server::Config::default());
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = read_events(&config);
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let (disconnect_sender, disconnect_receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
@@ -2865,6 +2886,34 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(handler.0, MAX_CHANNELS);
+    }
+
+    /// Reads the client's opens and drops their channels, as a handler does
+    /// that takes the data itself
+    #[tokio::test]
+    async fn only_a_window_paced_by_reads_is_told_of_them() {
+        for (manual, openssh) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut session = authenticated_session();
+            let config = Arc::get_mut(&mut session.common.config).unwrap();
+            config.manual_window = manual;
+            config.openssh_connection = openssh;
+            (session.sender.reads, session.reads_receiver) = read_events(&session.common.config);
+            let mut open = vec![crate::msg::CHANNEL_OPEN];
+            "session".encode(&mut open).unwrap();
+            for field in [0u32, 1024 * 1024, 32 * 1024] {
+                field.encode(&mut open).unwrap();
+            }
+            for _ in 0..50 {
+                let mut pkt = session
+                    .maybe_decompress(&mut incoming_packet(open.clone()))
+                    .unwrap();
+                super::super::reply(&mut session, &mut AcceptSessions(0), &mut pkt)
+                    .await
+                    .unwrap();
+            }
+            let told = if manual || openssh { 0 } else { 50 };
+            assert_eq!(session.reads_receiver.len(), told, "{manual} {openssh}");
+        }
     }
 
     #[test]
