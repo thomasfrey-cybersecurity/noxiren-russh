@@ -126,7 +126,9 @@ pub struct Config {
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
-    /// Consecutive data counts as a single message. It is bounded by `window_size`
+    /// Consecutive data counts as a single message. It is bounded by `window_size`.
+    /// With `manual_window` or `openssh_connection` each message counts, and a
+    /// [`Channel`] that is kept and not read stalls the session once it is full
     pub channel_buffer_size: usize,
     /// Maximum number of open channels on a connection. Channel opens that
     /// the handler has not answered yet count too. Opens over the limit are
