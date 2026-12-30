@@ -225,6 +225,7 @@ impl ServerKex {
                 }
 
                 let kex = KEXES.get(&names.kex).ok_or(Error::UnknownAlgo)?.make();
+                handler.kex_negotiated(&names).await?;
 
                 if kex.skip_exchange() {
                     let (newkeys, sealing_key) = compute_keys(

@@ -4,7 +4,8 @@
 //! `SSH_MSG_KEXINIT` of the client before the negotiation, the first one
 //! and those of a re-key, also one without an algorithm in common and one
 //! that does not parse; an error of the handler ends the connection
-//! before authentication.
+//! before authentication. `server::Handler::kex_negotiated` follows with the
+//! algorithms, if there are some in common.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -39,8 +40,12 @@ impl client::Handler for Client {
     }
 }
 
+/// The key exchange and the host key algorithm of each negotiation.
+type Negotiated = Arc<Mutex<Vec<(kex::Name, ssh_key::Algorithm)>>>;
+
 struct Server {
     seen: Seen,
+    negotiated: Negotiated,
     refuse: bool,
     delay: Duration,
     authenticated: Arc<AtomicBool>,
@@ -58,6 +63,14 @@ impl server::Handler for Server {
         Ok(())
     }
 
+    async fn kex_negotiated(&mut self, names: &Names) -> Result<(), Self::Error> {
+        let seen = self.seen.lock().unwrap().len();
+        let mut negotiated = self.negotiated.lock().unwrap();
+        negotiated.push((names.kex, names.key.clone()));
+        assert_eq!(negotiated.len(), seen, "each right after its KEXINIT");
+        Ok(())
+    }
+
     async fn auth_publickey(
         &mut self,
         _user: &str,
@@ -71,6 +84,7 @@ impl server::Handler for Server {
 struct Fixture {
     addr: SocketAddr,
     seen: Seen,
+    negotiated: Negotiated,
     authenticated: Arc<AtomicBool>,
     /// Whether the server's session ended without an error.
     server: JoinHandle<bool>,
@@ -101,9 +115,11 @@ async fn serve_with(config: server::Config, refuse: bool, delay: Duration) -> Fi
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Seen::default();
+    let negotiated = Negotiated::default();
     let authenticated = Arc::new(AtomicBool::new(false));
     let handler = Server {
         seen: seen.clone(),
+        negotiated: negotiated.clone(),
         refuse,
         delay,
         authenticated: authenticated.clone(),
@@ -118,6 +134,7 @@ async fn serve_with(config: server::Config, refuse: bool, delay: Duration) -> Fi
     Fixture {
         addr,
         seen,
+        negotiated,
         authenticated,
         server,
     }
@@ -233,6 +250,7 @@ async fn the_handler_sees_a_kexinit_without_an_algorithm_in_common() {
     let seen = fixture.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert!(offers(&seen[0], kex::CURVE25519_PRE_RFC_8731.as_ref()));
+    assert!(fixture.negotiated.lock().unwrap().is_empty());
     assert!(!fixture.authenticated.load(Ordering::SeqCst));
 }
 
@@ -248,6 +266,32 @@ async fn an_error_of_the_handler_ends_the_connection_before_authentication() {
     assert!(!ended_cleanly);
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
     assert!(!fixture.authenticated.load(Ordering::SeqCst));
+}
+
+/// The handler is told what was negotiated, for the first key exchange and
+/// for a re-key: the key exchange and the host key that signs.
+#[tokio::test]
+async fn the_handler_is_told_the_algorithms_of_each_key_exchange() {
+    const BOTH: &[kex::Name] = &[kex::ECDH_SHA2_NISTP256];
+    let fixture = serve(server_config(Some(BOTH)), false).await;
+    let mut session = client::connect(client_config(Some(BOTH)), fixture.addr, Client)
+        .await
+        .unwrap();
+    log_in(&mut session).await;
+    session.rekey_soon().await.unwrap();
+    wait_for(&fixture.seen, 2).await;
+    let told = async {
+        while fixture.negotiated.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, told).await.expect("told");
+    let each = (kex::ECDH_SHA2_NISTP256, ssh_key::Algorithm::Ed25519);
+    assert_eq!(*fixture.negotiated.lock().unwrap(), [each.clone(), each]);
+    session
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
 }
 
 /// The key exchange waits for the handler, so a server can pace a peer.

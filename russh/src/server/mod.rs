@@ -508,6 +508,25 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
+    /// Called once the algorithms of a key exchange are negotiated, the
+    /// first one and every re-key, right after
+    /// [`Handler::kex_init_received`] and before the server reads the next
+    /// message: nothing of the key exchange is computed and nothing signed
+    /// with the host key yet. `names` are the algorithms both sides use from
+    /// now on. It is not called if the two have no algorithm in common.
+    ///
+    /// What the exchange costs the server depends on `names.kex` and
+    /// `names.key` alone, so a server that paces its peers can charge the
+    /// one that was chosen. The key exchange waits for the returned future;
+    /// what [`Handler::kex_init_received`] says of time holds here as well.
+    #[allow(unused_variables)]
+    fn kex_negotiated(
+        &mut self,
+        names: &negotiation::Names,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Called for every authentication request before it is looked into,
     /// with its names as the client sent them. What becomes of the request
     /// is told by the methods below or by [`Handler::auth_rejected`]; with
